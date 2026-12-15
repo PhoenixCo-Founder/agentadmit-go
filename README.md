@@ -319,6 +319,9 @@ granted, err := client.Exchange(agentadmit.ExchangeRequest{
 _, err = client.Revoke(agentadmit.RevokeRequest{ConnectionID: granted.ConnectionID})
 ```
 
+Since 1.16.0 the answer carries `RevocationReceipt`: a signed record of when the app revoked the agent's access (a JWS signed with your app's key, pointing at the revoke's row on the consent trail). Give it to the person who revoked; anyone can check it with `verify-revocation-receipt.mjs` from [agentadmit-verifiers](https://github.com/PhoenixCo-Founder/agentadmit-verifiers) and the keys at `GET /api/v1/apps/{app_id}/signing-keys`. It does not prove the agent stopped: a call already past verification when the revoke lands still finishes. When none came back, `RevocationReceiptUnavailable` says why; the connection is revoked either way.
+
+
 ## Declared Purpose
 
 Declared purpose: the user-facing reason recorded on the grant at the consent moment. It is a review-time record only, never an enforcement input; authorization decisions ride scopes, connection status, and consent.

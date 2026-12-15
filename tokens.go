@@ -265,6 +265,22 @@ type RevokeResponse struct {
 	ConnectionID  string `json:"connection_id"`
 	RevokedAt     string `json:"revoked_at"`
 	TokensRevoked bool   `json:"tokens_revoked"`
+	// AlreadyRevoked is true when the connection was revoked before this call.
+	AlreadyRevoked bool `json:"already_revoked,omitempty"`
+	// RevocationReceipt is a signed record of when the app revoked the
+	// agent's access: a compact JWS signed with the app's key, pointing at
+	// the connection_revoked row of the consent trail. Hand it to the person
+	// who revoked; anyone can check it with verify-revocation-receipt.mjs
+	// (github.com/PhoenixCo-Founder/agentadmit-verifiers) and the keys at
+	// GET /api/v1/apps/{app_id}/signing-keys. It does not prove the agent
+	// stopped: a call already past verification when the revoke landed still
+	// finishes. On an already-revoked connection it is the receipt for the
+	// original revoke. Empty when RevocationReceiptUnavailable is set.
+	RevocationReceipt string `json:"revocation_receipt,omitempty"`
+	// RevocationReceiptUnavailable says why no receipt came back:
+	// "ledger_write_failed", "signing_key_unavailable" or "no_ledger_row".
+	// The connection is revoked either way.
+	RevocationReceiptUnavailable string `json:"revocation_receipt_unavailable,omitempty"`
 }
 
 // Revoke revokes a connection (and its access tokens).
