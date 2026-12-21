@@ -114,14 +114,26 @@ type AgentAdmitError struct {
 
 // Error implements the error interface.
 func (e *AgentAdmitError) Error() string {
-	if e.Cause != nil {
+	// 1.17.0: the cause of an action-money failure is the app's own error,
+	// which can hold invoice or customer details: it stays on Cause and out
+	// of the text, also when a caller formats the embedded *AgentAdmitError.
+	// The same holds for an unreadable request body (the read error).
+	if e.Cause != nil && e.Code != ErrCodeActionMoneyOption && e.Code != ErrCodeRequestBodyUnreadable {
 		return fmt.Sprintf("agentadmit [%s]: %s: %v", e.Code, e.Message, e.Cause)
 	}
 	return fmt.Sprintf("agentadmit [%s]: %s", e.Code, e.Message)
 }
 
 // Unwrap returns the underlying cause, enabling errors.Is / errors.As chains.
+// For an action-money failure and an unreadable request body the cause is
+// the app's own error or a read error, not part of this verify call: the
+// chain stops here (1.17.0), so an SDK error the app's function returned
+// (another call's confirmation or decline) never reads as this call's. The
+// cause stays on Cause.
 func (e *AgentAdmitError) Unwrap() error {
+	if e.Code == ErrCodeActionMoneyOption || e.Code == ErrCodeRequestBodyUnreadable {
+		return nil
+	}
 	return e.Cause
 }
 

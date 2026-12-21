@@ -184,6 +184,26 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		Token:  token,
 		Scopes: requiredScopes,
 	}
+	if tel != nil {
+		// 1.17.0: money the app meant to sign never vanishes. A failed
+		// ActionMoney option, incomplete money or a value JSON would change
+		// fails the call here, before any request.
+		if tel.optionErr != nil {
+			return nil, tel.optionErr
+		}
+		if tel.ActionMoney != nil {
+			money := copyActionMoney(tel.ActionMoney)
+			if failure := checkActionMoney(money); failure != nil {
+				return nil, failure
+			}
+			tel = &VerifyTelemetry{
+				ScopeUsed: tel.ScopeUsed, Endpoint: tel.Endpoint, Method: tel.Method,
+				ConsentFirst: tel.ConsentFirst, ActionAttestationID: tel.ActionAttestationID,
+				RequestDigest: tel.RequestDigest, ActionSummary: tel.ActionSummary,
+				ActionMoney: money,
+			}
+		}
+	}
 	applyTelemetry(&reqBody, tel)
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
@@ -272,6 +292,14 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		// A 4xx response (e.g. 400 {"active":true}) must never be honored —
 		// it indicates the request was malformed or the token was rejected
 		// at the transport level.
+		// 1.17.0: a 400 naming invalid_fields is the app's action field in
+		// the wrong form (the token was not looked at). Any other 400 keeps
+		// the path below.
+		if resp.StatusCode == http.StatusBadRequest {
+			if fieldsErr := parseActionFieldsRejected(respBytes); fieldsErr != nil {
+				return nil, fieldsErr
+			}
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, newError(ErrCodeInvalidToken,
 				fmt.Sprintf("introspection returned non-2xx status %d", resp.StatusCode), nil)
@@ -518,6 +546,16 @@ func applyTelemetry(body *verifyRequest, tel *VerifyTelemetry) {
 	body.ActionAttestationID = truncateRunes(strings.TrimSpace(tel.ActionAttestationID), maxActionAttestationChars)
 	body.RequestDigest = truncateRunes(strings.TrimSpace(tel.RequestDigest), maxRequestDigestChars)
 	body.ActionSummary = truncateRunes(strings.TrimSpace(tel.ActionSummary), maxActionSummaryChars)
+	// Amount, currency and payee (1.17.0): exactly as given, checked by
+	// checkActionMoney before this runs.
+	if m := tel.ActionMoney; m != nil {
+		body.ActionAmount = m.Amount
+		body.ActionCurrency = m.Currency
+		if m.Payee != nil {
+			payee := *m.Payee
+			body.ActionPayee = &payee
+		}
+	}
 }
 
 // truncateRunes returns s truncated to at most max runes.

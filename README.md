@@ -540,6 +540,102 @@ expose the strictly parsed consumed ceremony (`action_session_id`,
 `consumed: true`), so an app running its own transaction step-up can treat
 it as that confirmation instead of asking the human twice.
 
+### Confirm each time: amount, currency and payee
+
+When a confirm-each-time call moves money, give the SDK the amount, its
+currency and the payee with `ActionMoney`, next to `ActionSummary`. The SDK
+sends them as `action_amount`, `action_currency` and `action_payee` on the
+verify call. The hosted page shows them in a block of their own above your
+summary, under the caption "Amount and payee as reported by {your app}.", and
+the amount, currency and payee the person approved are part of what their
+passkey signs. A call that is not a payment gives no `ActionMoney`, and no
+money fields are sent for it; the body limit and read checks below are new
+in 1.17.0 on every route with `ActionSummary` or `ActionMoney`.
+
+```go
+pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
+    ActionSummary: func(r *http.Request, body []byte) string {
+        return "Pay invoice 1042"
+    },
+    ActionMoney: func(r *http.Request, body []byte) (*agentadmit.ActionMoney, error) {
+        var p struct {
+            AmountText string `json:"amount_text"` // "50.00"
+            Currency   string `json:"currency"`    // "USD"
+            PayeeName  string `json:"payee_name"`  // "Alex Rivera" (optional)
+        }
+        if err := json.Unmarshal(body, &p); err != nil {
+            return nil, err
+        }
+        money := &agentadmit.ActionMoney{Amount: p.AmountText, Currency: p.Currency}
+        if p.PayeeName != "" {
+            money.Payee = &p.PayeeName
+        }
+        return money, nil
+    },
+}, "write:payments")(payHandler)
+```
+
+- Each value is a string in one accepted form, and the SDK sends it exactly
+  as you give it: nothing is trimmed, re-cased, rounded or converted. The
+  currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
+  exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY,
+  `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
+  `Payee` is a pointer: leave it nil when there is no payee. The App Owner
+  Guide ("Amount, currency and payee") has the full rules.
+- A value in another form is refused by the hosted service with HTTP 400
+  `invalid_fields`. `Validate*` returns `*agentadmit.ActionFieldsRejectedError`
+  (`InvalidFields`, `Description`), and every middleware answers the agent with
+  HTTP 500 `server_error` naming the field: it is your app's value, not the
+  agent's token.
+- Return `(nil, nil)` for an action without money. A returned error, a panic,
+  an empty `Amount` or `Currency`, a value that is not valid UTF-8, or a body
+  the SDK could not read fails the call with `*agentadmit.ActionMoneyOptionError`
+  (HTTP 500 `server_error` from every middleware), and the call is not sent.
+  Unlike a summary, the money is not left out silently. The answer to the
+  agent is a fixed sentence, and so is the error's `Error()` text; your
+  function's error is on the error's `Cause`.
+- `ActionMoney` also reads the request body once (restored for your handler)
+  and sends its `sha256:` digest, as `ActionSummary` does. Each callback gets
+  its own copy of the body and of the request, so nothing a callback does to
+  them changes the digest or what your handler reads. Your function is called
+  once per call, and the same values go out on every rate-limit retry.
+- On a route with `ActionSummary` or `ActionMoney` the SDK reads the body
+  before the agent's token is checked (its digest goes on the verify call), so
+  on a request that carries an AgentAdmit token it accepts a body of at most
+  `MaxBodyBytes` (default 10 MiB, the cap `net/http` puts on a URL-encoded
+  form body; it reads one byte more to tell a longer body). On the optional
+  middleware (`MiddlewareWithOptions`) a request without a token passes
+  through unread and unlimited, as before; the required-agent variants answer
+  it with 401 without reading the body. A
+  larger body is refused before it is buffered:
+  the call fails with `*agentadmit.RequestTooLargeError`, every middleware
+  answers HTTP 413 `request_too_large`, no callback is called and your handler
+  does not run. This limit is new in 1.17.0 and applies to summary-only routes
+  too; set `MaxBodyBytes` higher on a route that takes larger bodies. A
+  multipart form a callback parses on its own copy of the request is removed
+  when the callback returns.
+- A body that cannot be read in full on such a route (an `http.MaxBytesReader`
+  of your own with a lower limit, a dropped connection) is not passed on as
+  if it were whole: over your own limit is HTTP 413 `request_too_large`, any
+  other read error, or a body shorter than its `Content-Length` (a middleware
+  ahead of this one already read it), on a summary-only route is HTTP 400
+  `invalid_request`
+  (`*agentadmit.RequestBodyUnreadableError`), and on a money route it is the
+  money error above. Nothing is sent to verify and your handler does not run.
+  Put this middleware ahead of anything that reads the body: a body read
+  earlier and of unknown length cannot be told from an empty one.
+- Direct callers set `VerifyTelemetry.ActionMoney` themselves; the same checks
+  apply before any request.
+- On the retry, give the same three values: a retry whose values differ is
+  refused with `attestation_status: "action_mismatch"`.
+- The `confirmation` and `declined` blocks (`Confirmation.Amount`,
+  `Currency`, `Payee`) carry the three members when the action has them, and
+  are unchanged when it has none.
+- **The amount is the one you report.** AgentAdmit does not see the request
+  itself, and the fields decide nothing: whether a call needs a confirmation
+  is still the mark on the scope, and AgentAdmit sets no limit on the amount.
+  Build the values from the same payload you are about to charge.
+
 ### Confirm each time: when the user has no passkey yet
 
 A confirmation link handed to an agent can only ask a passkey that is
@@ -733,7 +829,7 @@ The AgentAdmit Go SDK runs server-side and does not interact with app stores or 
 - Manages connection lifecycle (create, revoke) via the AgentAdmit hosted service
 
 ### What the SDK does NOT do
-- Does not transmit raw end-user PII (such as name, email, or device identifiers) - each introspection request sends the opaque access token and your API key
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body when a route sets `ActionSummary` or `ActionMoney`) and the values your app chooses to give it: the `ActionSummary` text (trimmed and cut to 200 characters) and the `ActionMoney` amount, currency and payee (sent unchanged), both of which can name a person
 - Does not perform passive background telemetry or analytics - network calls occur only during active token validation
 - Does not maintain its own persistent storage - all connection state and audit logs are managed by the AgentAdmit hosted service
 

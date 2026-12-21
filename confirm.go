@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 )
@@ -52,6 +53,15 @@ const (
 	maxRequestDigestChars     = 128
 	maxActionSummaryChars     = 200
 )
+
+// DefaultMaxActionBodyBytes (1.17.0) is the largest request body the SDK
+// reads on a route with ActionSummary or ActionMoney when
+// ScopeOptions.MaxBodyBytes is not set: 10 MiB, the cap net/http's own
+// Request.ParseForm puts on an application/x-www-form-urlencoded body
+// (net/http/request.go, parsePostForm: "10 MB is a lot of text"). The body is
+// read before the agent's token is checked (the digest goes on the verify
+// call), so it is bounded before it is buffered.
+const DefaultMaxActionBodyBytes int64 = 10 << 20
 
 // confirmationRequiredDescription is the fixed fallback description written
 // when the hosted service does not supply its own.
@@ -95,6 +105,11 @@ type ActionDecline struct {
 	Endpoint        *string `json:"endpoint"`
 	RequestDigest   *string `json:"request_digest"`
 	Summary         *string `json:"summary"`
+	// Amount, Currency and Payee (1.17.0) are set only when the hosted block
+	// has them as JSON strings, and left out of the 403 body otherwise.
+	Amount   *string `json:"amount,omitempty"`
+	Currency *string `json:"currency,omitempty"`
+	Payee    *string `json:"payee,omitempty"`
 }
 
 // ActionConfirmation is the hosted confirm-each-time ceremony staged for one
@@ -124,6 +139,12 @@ type ActionConfirmation struct {
 	Endpoint           *string `json:"endpoint"`
 	RequestDigest      *string `json:"request_digest"`
 	Summary            *string `json:"summary"`
+	// Amount, Currency and Payee (1.17.0) are set only when the hosted block
+	// has them as JSON strings, and left out of the 403 body otherwise, so
+	// the body of an action without money is unchanged.
+	Amount   *string `json:"amount,omitempty"`
+	Currency *string `json:"currency,omitempty"`
+	Payee    *string `json:"payee,omitempty"`
 }
 
 // ActionConfirmationConsumed reports that THIS call was accepted because the
@@ -157,7 +178,12 @@ type ConfirmationRequiredError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *ConfirmationRequiredError) Unwrap() error { return e.AgentAdmitError }
+func (e *ConfirmationRequiredError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 // IsConfirmationRequired reports whether err is a confirm-each-time refusal
 // carrying a staged confirmation ceremony.
@@ -177,7 +203,12 @@ type ConfirmationDeclinedError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *ConfirmationDeclinedError) Unwrap() error { return e.AgentAdmitError }
+func (e *ConfirmationDeclinedError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 // IsConfirmationDeclined reports whether err is a confirm-each-time refusal
 // carrying the user's decline for this exact action.
@@ -202,6 +233,31 @@ type ScopeOptions struct {
 	// confirmation page and committed into the passkey signature; AgentAdmit
 	// does not verify it against the request.
 	ActionSummary func(r *http.Request, body []byte) string
+
+	// ActionMoney (1.17.0) returns the amount, currency and optional payee of
+	// THIS action, given the inbound request and its raw body bytes. The
+	// hosted confirmation page shows them in a block of their own above the
+	// summary, and they are part of what the person's passkey signs. The
+	// amount is the one the app reports.
+	//
+	// Return (nil, nil) for an action without money. A returned error, a
+	// panic, incomplete money (empty Amount or Currency) or a value that is
+	// not valid UTF-8 fails the call with *ActionMoneyOptionError (middleware:
+	// HTTP 500 server_error, nothing sent to verify), never a call without
+	// the money. The values are sent exactly as returned. Setting it also
+	// reads the body once (re-buffered for the handler) and sends its digest,
+	// as ActionSummary does; a body that cannot be read fails the call.
+	ActionMoney func(r *http.Request, body []byte) (*ActionMoney, error)
+
+	// MaxBodyBytes (1.17.0) is the largest request body read on a route with
+	// ActionSummary or ActionMoney; zero or less means
+	// DefaultMaxActionBodyBytes (10 MiB). The body is read before the agent's
+	// token is checked, so a larger body is refused before it is buffered:
+	// the call fails with *RequestTooLargeError (every middleware: HTTP 413
+	// request_too_large), no callback is called and the handler is not run.
+	// Routes without ActionSummary or ActionMoney do not read the body and
+	// are not limited.
+	MaxBodyBytes int64
 
 	// ReportOutcome enables the post-handler outcome hook. When true, the
 	// middleware reports only after the app handler returns with a valid HTTP
@@ -242,20 +298,85 @@ func ActionAttestation(r *http.Request) string {
 }
 
 // RequestTelemetryWithOptions is RequestTelemetry plus the confirm-each-time
-// fields from opts. When opts.ActionSummary is set it reads r.Body, restores
-// it so the downstream handler reads the same bytes, and carries the request
-// digest and the summary on the verify call. The attestation header is
-// forwarded either way (RequestTelemetry already does that). Returns nil for
-// a nil request.
+// fields from opts. When opts.ActionSummary or opts.ActionMoney is set it
+// reads r.Body, restores it so the downstream handler reads the same bytes,
+// and carries the request digest, the summary and the money on the verify
+// call. Each callback gets its own copy of the body bytes and of the request
+// (with a reader over that copy), so a callback that changes its bytes or
+// reads its request body changes neither the digest, the other callback's
+// input nor what the handler reads. The attestation header is forwarded
+// either way (RequestTelemetry already does that).
+//
+// Returns nil for a nil request, except when opts.ActionMoney is set: then it
+// returns telemetry carrying an *ActionMoneyOptionError (reason no_request),
+// which validation returns before any request, so the call cannot go out
+// without the money. A failed ActionMoney option is carried the same way.
 func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredScopes ...string) *VerifyTelemetry {
 	tel := RequestTelemetry(r, requiredScopes...)
-	if tel == nil || opts.ActionSummary == nil {
+	if tel == nil {
+		if opts.ActionMoney != nil {
+			// A money function with no request to call it on: the call fails
+			// at validation instead of going out without the money.
+			return &VerifyTelemetry{optionErr: newActionMoneyOptionError(ActionMoneyReasonNoRequest, nil)}
+		}
 		return tel
 	}
-	body := readAndRestoreBody(r)
+	if opts.ActionSummary == nil && opts.ActionMoney == nil {
+		return tel
+	}
+	limit := opts.MaxBodyBytes
+	if limit <= 0 {
+		limit = DefaultMaxActionBodyBytes
+	}
+	body, readErr := readAndRestoreBodyLimited(r, limit)
+	// The SDK's own size refusal is returned as is; an error a custom body
+	// reader wraps is a read error like any other.
+	if tooLarge, ok := readErr.(*RequestTooLargeError); ok {
+		// Fail closed: no digest, no callback, and the handler (which the
+		// middleware does not run) gets no prefix of the body.
+		tel.optionErr = tooLarge
+		return tel
+	}
+	if readErr != nil {
+		// A body cut short (an upstream http.MaxBytesReader, a dropped
+		// connection) never reaches the callbacks, the verify call or the
+		// handler as if it were whole.
+		if opts.ActionMoney != nil {
+			tel.optionErr = newActionMoneyOptionError(ActionMoneyReasonNoBody, readErr)
+		} else {
+			tel.optionErr = &RequestBodyUnreadableError{AgentAdmitError: newError(ErrCodeRequestBodyUnreadable, requestBodyUnreadableMessage, readErr)}
+		}
+		return tel
+	}
 	tel.RequestDigest = RequestDigest(body)
-	if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, r, body)); summary != "" {
-		tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
+	// The handler's reader is restored over the private bytes again after the
+	// callbacks, whatever they did.
+	defer func() {
+		if body != nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+	}()
+	if opts.ActionSummary != nil {
+		withCallbackInput(r, body, func(cr *http.Request, cb []byte) {
+			if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, cr, cb)); summary != "" {
+				tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
+			}
+		})
+	}
+	if opts.ActionMoney != nil {
+		var money *ActionMoney
+		var failure *ActionMoneyOptionError
+		withCallbackInput(r, body, func(cr *http.Request, cb []byte) {
+			money, failure = readActionMoney(opts.ActionMoney, cr, cb)
+		})
+		if failure == nil {
+			failure = checkActionMoney(money)
+		}
+		if failure != nil {
+			tel.optionErr = failure
+			return tel
+		}
+		tel.ActionMoney = money
 	}
 	return tel
 }
@@ -273,23 +394,99 @@ func safeActionSummary(summary func(*http.Request, []byte) string, r *http.Reque
 	return summary(r, body)
 }
 
-// readAndRestoreBody reads the whole request body and puts it back on the
-// request, so computing the digest never costs the handler its body. Returns
-// nil when there is no body or it could not be read (no digest is then sent —
-// the hosted service refuses the call rather than confirming a payload the
-// SDK could not see).
-func readAndRestoreBody(r *http.Request) []byte {
-	if r == nil || r.Body == nil || r.Body == http.NoBody {
-		return nil
+// withCallbackInput gives an app callback its own copy of the body bytes
+// (one copy: the callback's slice and its request's reader share it) and a
+// shallow clone of the request whose body reads that copy (1.17.0). A
+// multipart form the callback parses on its clone (ParseMultipartForm,
+// FormValue, FormFile) can spill file parts to temporary files that net/http
+// would never clean (it cleans only the server's own request): such a form is
+// removed when the callback returns, also after an error or a recovered
+// panic. A form the request already had is inherited, belongs to the server
+// request and is left alone.
+func withCallbackInput(r *http.Request, body []byte, fn func(cr *http.Request, cb []byte)) {
+	var own []byte
+	if body != nil {
+		own = append([]byte(nil), body...)
 	}
-	raw, err := io.ReadAll(r.Body)
-	_ = r.Body.Close()
-	r.Body = io.NopCloser(bytes.NewReader(raw))
-	if err != nil {
-		return nil
+	inherited := r.MultipartForm != nil
+	cr := r.Clone(r.Context())
+	if own != nil {
+		cr.Body = io.NopCloser(bytes.NewReader(own))
+	} else {
+		cr.Body = http.NoBody
 	}
-	return raw
+	defer func() {
+		if !inherited && cr.MultipartForm != nil {
+			_ = cr.MultipartForm.RemoveAll()
+		}
+	}()
+	fn(cr, own)
 }
+
+// readAndRestoreBodyLimited reads at most limit bytes of the body (1.17.0).
+// A declared Content-Length over the limit is refused without reading; a
+// body that turns out longer is refused after limit+1 bytes. On refusal the
+// request's body is replaced by a reader that returns the same
+// *RequestTooLargeError, so nothing downstream reads a prefix of it. A body
+// shorter than a declared Content-Length (already read by an earlier
+// middleware, or cut short) is a read error, never an empty or partial body.
+func readAndRestoreBodyLimited(r *http.Request, limit int64) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		if r.ContentLength > 0 {
+			// A declared body that is not there (taken by someone else).
+			return nil, errBodyShort
+		}
+		return nil, nil
+	}
+	if r.ContentLength > limit {
+		_ = r.Body.Close()
+		tooLarge := newRequestTooLargeError(limit)
+		r.Body = io.NopCloser(errReader{tooLarge})
+		return nil, tooLarge
+	}
+	// One byte past the limit tells "longer" from "exactly the limit"; at
+	// math.MaxInt64 no body can be longer, and limit+1 would wrap.
+	lookahead := limit
+	if limit < math.MaxInt64 {
+		lookahead = limit + 1
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, lookahead))
+	_ = r.Body.Close()
+	var upstream *http.MaxBytesError
+	if int64(len(raw)) > limit || errors.As(err, &upstream) {
+		tooLarge := newRequestTooLargeError(limit)
+		if upstream != nil {
+			tooLarge.Limit = upstream.Limit
+		}
+		r.Body = io.NopCloser(errReader{tooLarge})
+		return nil, tooLarge
+	}
+	if err == nil && r.ContentLength > 0 && int64(len(raw)) != r.ContentLength {
+		// A clean end before the declared length: an earlier reader (a
+		// middleware that called ParseForm or ParseMultipartForm) took the
+		// body, or it was cut short. The digest would bind what is left, not
+		// the request.
+		err = errBodyShort
+	}
+	if err != nil {
+		// No prefix is installed: whoever reads the body sees the error.
+		r.Body = io.NopCloser(errReader{err})
+		return nil, err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return raw, nil
+}
+
+// errBodyShort is the read error for a body shorter than its declared
+// Content-Length (1.17.0).
+var errBodyShort = errors.New("request body shorter than its Content-Length (already read, or cut short)")
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // ActionConfirmationFromContext returns the confirmation the hosted service
 // consumed for this call, as stored by middleware, or nil when this call did
@@ -335,6 +532,9 @@ func parseActionConfirmation(raw json.RawMessage) *ActionConfirmation {
 		Endpoint:           nullableString(fields["endpoint"]),
 		RequestDigest:      nullableString(fields["request_digest"]),
 		Summary:            nullableString(fields["summary"]),
+		Amount:             nullableString(fields["amount"]),
+		Currency:           nullableString(fields["currency"]),
+		Payee:              nullableString(fields["payee"]),
 	}
 }
 
@@ -365,6 +565,9 @@ func parseActionDecline(raw json.RawMessage) *ActionDecline {
 		Endpoint:        nullableString(fields["endpoint"]),
 		RequestDigest:   nullableString(fields["request_digest"]),
 		Summary:         nullableString(fields["summary"]),
+		Amount:          nullableString(fields["amount"]),
+		Currency:        nullableString(fields["currency"]),
+		Payee:           nullableString(fields["payee"]),
 	}
 }
 

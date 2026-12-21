@@ -254,6 +254,12 @@ type verifyRequest struct {
 	ActionAttestationID string `json:"action_attestation_id,omitempty"`
 	RequestDigest       string `json:"request_digest,omitempty"`
 	ActionSummary       string `json:"action_summary,omitempty"`
+
+	// Amount, currency and payee (1.17.0), sent exactly as the app gave
+	// them; omitted when the action has no money.
+	ActionAmount   string  `json:"action_amount,omitempty"`
+	ActionCurrency string  `json:"action_currency,omitempty"`
+	ActionPayee    *string `json:"action_payee,omitempty"`
 }
 
 // VerifyTelemetry carries optional per-call audit fields sent with the
@@ -298,6 +304,20 @@ type VerifyTelemetry struct {
 	// action shown to the human on the hosted confirmation page and
 	// committed into the signature. Trimmed and capped at 200 characters.
 	ActionSummary string
+
+	// ActionMoney (1.17.0) is the amount, currency and optional payee of THIS
+	// action, sent as action_amount, action_currency and action_payee exactly
+	// as given (no trim, no cap, no conversion). Nil for an action without
+	// money. Incomplete money, or a value that is not valid UTF-8, fails the
+	// call with *ActionMoneyOptionError before any request. Middleware fills
+	// it from ScopeOptions.ActionMoney.
+	ActionMoney *ActionMoney
+
+	// optionErr is set by RequestTelemetryWithOptions when the app's
+	// ActionMoney option failed (*ActionMoneyOptionError) or the body was
+	// over the route's limit (*RequestTooLargeError); validation returns it
+	// before any request.
+	optionErr error
 }
 
 // contextKey is the unexported type used to store TokenInfo in a

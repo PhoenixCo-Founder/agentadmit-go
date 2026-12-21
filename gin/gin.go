@@ -147,6 +147,16 @@ func GetTokenInfo(c *gin.Context) *agentadmit.TokenInfo {
 }
 
 func abortWithError(c *gin.Context, err error) {
+	// 1.17.0: a body over the route's limit or one that could not be read.
+	if status, payload := agentadmit.RequestBodyErrorPayload(err); payload != nil {
+		c.AbortWithStatusJSON(status, payload)
+		return
+	}
+	// 1.17.0: the app's own action fields, not the agent's token.
+	if payload := agentadmit.ActionFieldErrorPayload(err); payload != nil {
+		c.AbortWithStatusJSON(500, payload)
+		return
+	}
 	var aaErr *agentadmit.AgentAdmitError
 	if errors.As(err, &aaErr) {
 		switch aaErr.Code {
