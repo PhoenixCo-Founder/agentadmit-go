@@ -268,11 +268,19 @@ func ActionAttestation(r *http.Request) string {
 }
 
 // RequestTelemetryWithOptions is RequestTelemetry plus the confirm-each-time
-// fields from opts. When opts.ActionSummary is set it reads r.Body, restores
-// it so the downstream handler reads the same bytes, and carries the request
-// digest and the summary on the verify call. The attestation header is
-// forwarded either way (RequestTelemetry already does that). Returns nil for
-// a nil request.
+// fields from opts. When opts.ActionSummary or opts.ActionMoney is set it
+// reads r.Body, restores it so the downstream handler reads the same bytes,
+// and carries the request digest, the summary and the money on the verify
+// call. Each callback gets its own copy of the body bytes and of the request
+// (with a reader over that copy), so a callback that changes its bytes or
+// reads its request body changes neither the digest, the other callback's
+// input nor what the handler reads. The attestation header is forwarded
+// either way (RequestTelemetry already does that).
+//
+// Returns nil for a nil request, except when opts.ActionMoney is set: then it
+// returns telemetry carrying an *ActionMoneyOptionError (reason no_request),
+// which validation returns before any request, so the call cannot go out
+// without the money. A failed ActionMoney option is carried the same way.
 func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredScopes ...string) *VerifyTelemetry {
 	tel := RequestTelemetry(r, requiredScopes...)
 	if tel == nil {
@@ -292,13 +300,22 @@ func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredSco
 		return tel
 	}
 	tel.RequestDigest = RequestDigest(body)
+	// The handler's reader is restored over the private bytes again after the
+	// callbacks, whatever they did.
+	defer func() {
+		if body != nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+	}()
 	if opts.ActionSummary != nil {
-		if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, r, body)); summary != "" {
+		cr, cb := callbackInput(r, body)
+		if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, cr, cb)); summary != "" {
 			tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
 		}
 	}
 	if opts.ActionMoney != nil {
-		money, failure := readActionMoney(opts.ActionMoney, r, body)
+		cr, cb := callbackInput(r, body)
+		money, failure := readActionMoney(opts.ActionMoney, cr, cb)
 		if failure == nil {
 			failure = checkActionMoney(money)
 		}
@@ -332,6 +349,22 @@ func safeActionSummary(summary func(*http.Request, []byte) string, r *http.Reque
 func readAndRestoreBody(r *http.Request) []byte {
 	raw, _ := readAndRestoreBodyErr(r)
 	return raw
+}
+
+// callbackInput gives an app callback its own copy of the body bytes and a
+// shallow clone of the request whose body reads that copy (1.17.0).
+func callbackInput(r *http.Request, body []byte) (*http.Request, []byte) {
+	var own []byte
+	if body != nil {
+		own = append([]byte(nil), body...)
+	}
+	cr := r.Clone(r.Context())
+	if own != nil {
+		cr.Body = io.NopCloser(bytes.NewReader(append([]byte(nil), own...)))
+	} else {
+		cr.Body = http.NoBody
+	}
+	return cr, own
 }
 
 // readAndRestoreBodyErr is readAndRestoreBody that also reports a read error

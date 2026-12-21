@@ -86,6 +86,12 @@ type ActionMoneyOptionError struct {
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
 func (e *ActionMoneyOptionError) Unwrap() error { return e.AgentAdmitError }
 
+// Error is the fixed text only: the app's own error (Cause) can hold invoice
+// or customer details, so it is left out of the string and stays on Cause.
+func (e *ActionMoneyOptionError) Error() string {
+	return fmt.Sprintf("agentadmit [%s]: %s", e.Code, e.Message)
+}
+
 func newActionMoneyOptionError(reason string, cause error) *ActionMoneyOptionError {
 	return &ActionMoneyOptionError{
 		AgentAdmitError: newError(ErrCodeActionMoneyOption, actionMoneyMessages[reason], cause),
@@ -178,13 +184,20 @@ func ActionFieldErrorPayload(err error) map[string]interface{} {
 // checked is the value sent on every retry, whatever the app does with its
 // own struct afterwards.
 func readActionMoney(fn func(*http.Request, []byte) (*ActionMoney, error), r *http.Request, body []byte) (money *ActionMoney, failure *ActionMoneyOptionError) {
+	// Completion is tracked apart from the recovered value: under
+	// GODEBUG=panicnil=1 a panic(nil) recovers as nil, and must still fail
+	// the call, never read as "no money".
+	completed := false
 	defer func() {
-		if v := recover(); v != nil {
-			money = nil
-			failure = newActionMoneyOptionError(ActionMoneyReasonPanic, fmt.Errorf("panic: %v", v))
+		if completed {
+			return
 		}
+		v := recover()
+		money = nil
+		failure = newActionMoneyOptionError(ActionMoneyReasonPanic, fmt.Errorf("panic: %v", v))
 	}()
 	got, err := fn(r, body)
+	completed = true
 	if err != nil {
 		return nil, newActionMoneyOptionError(ActionMoneyReasonError, err)
 	}

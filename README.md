@@ -591,10 +591,13 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
   the SDK could not read fails the call with `*agentadmit.ActionMoneyOptionError`
   (HTTP 500 `server_error` from every middleware), and the call is not sent.
   Unlike a summary, the money is not left out silently. The answer to the
-  agent is a fixed sentence; your function's error is on the error's `Cause`.
+  agent is a fixed sentence, and so is the error's `Error()` text; your
+  function's error is on the error's `Cause`.
 - `ActionMoney` also reads the request body once (restored for your handler)
-  and sends its `sha256:` digest, as `ActionSummary` does. Your function is
-  called once per call, and the same values go out on every rate-limit retry.
+  and sends its `sha256:` digest, as `ActionSummary` does. Each callback gets
+  its own copy of the body and of the request, so nothing a callback does to
+  them changes the digest or what your handler reads. Your function is called
+  once per call, and the same values go out on every rate-limit retry.
 - Direct callers set `VerifyTelemetry.ActionMoney` themselves; the same checks
   apply before any request.
 - On the retry, give the same three values: a retry whose values differ is

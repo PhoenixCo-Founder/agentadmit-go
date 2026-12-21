@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -389,5 +390,66 @@ func TestActionMoney_RefusalBlocksCarryStringMembersOnly(t *testing.T) {
 	var confErr *ConfirmationRequiredError
 	if !errors.As(err, &confErr) || confErr.Confirmation.Amount == nil || *confErr.Confirmation.Amount != "5000" || confErr.Confirmation.Payee != nil {
 		t.Fatalf("typed confirmation = %v", err)
+	}
+}
+
+// A callback that changes its bytes or reads its request body changes
+// neither the digest, the other callback's input nor the handler's body.
+func TestActionMoney_CallbacksGetTheirOwnBody(t *testing.T) {
+	var captured [][]byte
+	client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+	payload := `{"amount":"50.00"}`
+	var summarySaw, moneySaw string
+	opts := ScopeOptions{
+		ActionSummary: func(r *http.Request, body []byte) string {
+			summarySaw = string(body)
+			for i := range body {
+				body[i] = 'x'
+			}
+			_, _ = io.ReadAll(r.Body)
+			return "Pay"
+		},
+		ActionMoney: func(r *http.Request, body []byte) (*ActionMoney, error) {
+			moneySaw = string(body)
+			streamed, _ := io.ReadAll(r.Body)
+			if string(streamed) != payload {
+				t.Errorf("money callback's request body = %q", streamed)
+			}
+			body[12] = '9'
+			return &ActionMoney{Amount: "50.00", Currency: "USD"}, nil
+		},
+	}
+	var invoked bool
+	var seen string
+	rec := httptest.NewRecorder()
+	client.MiddlewareWithOptions(opts, "write:payments")(echoBodyHandler(&invoked, &seen)).ServeHTTP(rec, payRequest(payload))
+	if rec.Code != 200 || !invoked {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if summarySaw != payload || moneySaw != payload {
+		t.Errorf("callbacks saw %q / %q, want %q", summarySaw, moneySaw, payload)
+	}
+	if seen != payload {
+		t.Errorf("handler read %q, want the original %q", seen, payload)
+	}
+	if decodeMap(t, captured[0])["request_digest"] != sha256Of(payload) {
+		t.Errorf("digest is not of the original bytes")
+	}
+}
+
+// Error() is fixed text; the app's error stays on Cause.
+func TestActionMoneyOptionError_ErrorStringHoldsNoCause(t *testing.T) {
+	tel := RequestTelemetryWithOptions(payRequest(`{}`), ScopeOptions{ActionMoney: func(*http.Request, []byte) (*ActionMoney, error) {
+		return nil, errors.New("customer INV-SECRET-42")
+	}})
+	var captured [][]byte
+	client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+	_, err := client.ValidateWithTelemetry("ag_at_tok", nil, tel)
+	var moneyErr *ActionMoneyOptionError
+	if !errors.As(err, &moneyErr) || moneyErr.Cause == nil || !strings.Contains(moneyErr.Cause.Error(), "SECRET") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "SECRET") || strings.Contains(fmt.Sprintf("%v", err), "SECRET") {
+		t.Errorf("Error() holds the app's error: %q", err.Error())
 	}
 }
