@@ -172,6 +172,17 @@ func (c *Client) reportOutcomeFromStatus(r *http.Request, info *TokenInfo, statu
 func writeMiddlewareError(w http.ResponseWriter, err error) {
 	w.Header().Set("Content-Type", "application/json")
 
+	// 1.17.0: a body over the route's limit, refused before it was buffered.
+	if payload := RequestTooLargePayload(err); payload != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		b, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			b = []byte(`{"error":"request_too_large"}`)
+		}
+		w.Write(b)
+		return
+	}
+
 	// 1.17.0: the app's own action fields, not the agent's token.
 	if payload := ActionFieldErrorPayload(err); payload != nil {
 		w.WriteHeader(http.StatusInternalServerError)

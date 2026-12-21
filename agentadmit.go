@@ -188,8 +188,8 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		// 1.17.0: money the app meant to sign never vanishes. A failed
 		// ActionMoney option, incomplete money or a value JSON would change
 		// fails the call here, before any request.
-		if tel.actionMoneyErr != nil {
-			return nil, tel.actionMoneyErr
+		if tel.optionErr != nil {
+			return nil, tel.optionErr
 		}
 		if tel.ActionMoney != nil {
 			money := copyActionMoney(tel.ActionMoney)

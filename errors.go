@@ -114,7 +114,10 @@ type AgentAdmitError struct {
 
 // Error implements the error interface.
 func (e *AgentAdmitError) Error() string {
-	if e.Cause != nil {
+	// 1.17.0: the cause of an action-money failure is the app's own error,
+	// which can hold invoice or customer details: it stays on Cause and out
+	// of the text, also when a caller formats the embedded *AgentAdmitError.
+	if e.Cause != nil && e.Code != ErrCodeActionMoneyOption {
 		return fmt.Sprintf("agentadmit [%s]: %s: %v", e.Code, e.Message, e.Cause)
 	}
 	return fmt.Sprintf("agentadmit [%s]: %s", e.Code, e.Message)

@@ -162,6 +162,41 @@ func parseActionFieldsRejected(respBytes []byte) *ActionFieldsRejectedError {
 	}
 }
 
+// ErrCodeRequestTooLarge is the Code of *RequestTooLargeError (1.17.0).
+const ErrCodeRequestTooLarge ErrorCode = "request_too_large"
+
+// RequestTooLargeError reports that the request body on a route with
+// ActionSummary or ActionMoney was larger than ScopeOptions.MaxBodyBytes
+// (default DefaultMaxActionBodyBytes) (1.17.0). Nothing was sent to the
+// hosted service and no callback was called. Every middleware answers HTTP
+// 413 request_too_large.
+type RequestTooLargeError struct {
+	*AgentAdmitError
+	// Limit is the limit in bytes that the body went over.
+	Limit int64
+}
+
+// Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
+func (e *RequestTooLargeError) Unwrap() error { return e.AgentAdmitError }
+
+func newRequestTooLargeError(limit int64) *RequestTooLargeError {
+	return &RequestTooLargeError{
+		AgentAdmitError: newError(ErrCodeRequestTooLarge, "The request body is larger than this route accepts, so the call was not sent.", nil),
+		Limit:           limit,
+	}
+}
+
+// RequestTooLargePayload returns the HTTP 413 body for a
+// *RequestTooLargeError, or nil for any other error. The net/http, gin and
+// echo middleware use it, so the body is the same in all three.
+func RequestTooLargePayload(err error) map[string]interface{} {
+	var tooLarge *RequestTooLargeError
+	if errors.As(err, &tooLarge) {
+		return map[string]interface{}{"error": "request_too_large", "error_description": tooLarge.Message}
+	}
+	return nil
+}
+
 // ActionFieldErrorPayload returns the HTTP 500 server_error body for an
 // *ActionMoneyOptionError or *ActionFieldsRejectedError (the app's own action
 // fields, not the agent's token), or nil for any other error. The net/http,

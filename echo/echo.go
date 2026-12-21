@@ -172,6 +172,10 @@ func insufficientScopePayload(aaErr *agentadmit.AgentAdmitError) map[string]inte
 }
 
 func toEchoError(err error) error {
+	// 1.17.0: a body over the route's limit, refused before it was buffered.
+	if payload := agentadmit.RequestTooLargePayload(err); payload != nil {
+		return echo.NewHTTPError(http.StatusRequestEntityTooLarge, payload)
+	}
 	// 1.17.0: the app's own action fields, not the agent's token.
 	if payload := agentadmit.ActionFieldErrorPayload(err); payload != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, payload)

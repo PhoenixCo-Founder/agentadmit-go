@@ -53,6 +53,15 @@ const (
 	maxActionSummaryChars     = 200
 )
 
+// DefaultMaxActionBodyBytes (1.17.0) is the largest request body the SDK
+// reads on a route with ActionSummary or ActionMoney when
+// ScopeOptions.MaxBodyBytes is not set: 10 MiB, the cap net/http's own
+// Request.ParseForm puts on an application/x-www-form-urlencoded body
+// (net/http/request.go, parsePostForm: "10 MB is a lot of text"). The body is
+// read before the agent's token is checked (the digest goes on the verify
+// call), so it is bounded before it is buffered.
+const DefaultMaxActionBodyBytes int64 = 10 << 20
+
 // confirmationRequiredDescription is the fixed fallback description written
 // when the hosted service does not supply its own.
 const confirmationRequiredDescription = "This action requires a fresh human confirmation. " +
@@ -229,6 +238,16 @@ type ScopeOptions struct {
 	// as ActionSummary does; a body that cannot be read fails the call.
 	ActionMoney func(r *http.Request, body []byte) (*ActionMoney, error)
 
+	// MaxBodyBytes (1.17.0) is the largest request body read on a route with
+	// ActionSummary or ActionMoney; zero or less means
+	// DefaultMaxActionBodyBytes (10 MiB). The body is read before the agent's
+	// token is checked, so a larger body is refused before it is buffered:
+	// the call fails with *RequestTooLargeError (every middleware: HTTP 413
+	// request_too_large), no callback is called and the handler is not run.
+	// Routes without ActionSummary or ActionMoney do not read the body and
+	// are not limited.
+	MaxBodyBytes int64
+
 	// ReportOutcome enables the post-handler outcome hook. When true, the
 	// middleware reports only after the app handler returns with a valid HTTP
 	// status and the request context was not canceled. Aborted responses are
@@ -287,16 +306,27 @@ func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredSco
 		if opts.ActionMoney != nil {
 			// A money function with no request to call it on: the call fails
 			// at validation instead of going out without the money.
-			return &VerifyTelemetry{actionMoneyErr: newActionMoneyOptionError(ActionMoneyReasonNoRequest, nil)}
+			return &VerifyTelemetry{optionErr: newActionMoneyOptionError(ActionMoneyReasonNoRequest, nil)}
 		}
 		return tel
 	}
 	if opts.ActionSummary == nil && opts.ActionMoney == nil {
 		return tel
 	}
-	body, readErr := readAndRestoreBodyErr(r)
+	limit := opts.MaxBodyBytes
+	if limit <= 0 {
+		limit = DefaultMaxActionBodyBytes
+	}
+	body, readErr := readAndRestoreBodyLimited(r, limit)
+	var tooLarge *RequestTooLargeError
+	if errors.As(readErr, &tooLarge) {
+		// Fail closed: no digest, no callback, and the handler (which the
+		// middleware does not run) gets no prefix of the body.
+		tel.optionErr = tooLarge
+		return tel
+	}
 	if opts.ActionMoney != nil && readErr != nil {
-		tel.actionMoneyErr = newActionMoneyOptionError(ActionMoneyReasonNoBody, readErr)
+		tel.optionErr = newActionMoneyOptionError(ActionMoneyReasonNoBody, readErr)
 		return tel
 	}
 	tel.RequestDigest = RequestDigest(body)
@@ -308,19 +338,23 @@ func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredSco
 		}
 	}()
 	if opts.ActionSummary != nil {
-		cr, cb := callbackInput(r, body)
-		if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, cr, cb)); summary != "" {
-			tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
-		}
+		withCallbackInput(r, body, func(cr *http.Request, cb []byte) {
+			if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, cr, cb)); summary != "" {
+				tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
+			}
+		})
 	}
 	if opts.ActionMoney != nil {
-		cr, cb := callbackInput(r, body)
-		money, failure := readActionMoney(opts.ActionMoney, cr, cb)
+		var money *ActionMoney
+		var failure *ActionMoneyOptionError
+		withCallbackInput(r, body, func(cr *http.Request, cb []byte) {
+			money, failure = readActionMoney(opts.ActionMoney, cr, cb)
+		})
 		if failure == nil {
 			failure = checkActionMoney(money)
 		}
 		if failure != nil {
-			tel.actionMoneyErr = failure
+			tel.optionErr = failure
 			return tel
 		}
 		tel.ActionMoney = money
@@ -351,20 +385,33 @@ func readAndRestoreBody(r *http.Request) []byte {
 	return raw
 }
 
-// callbackInput gives an app callback its own copy of the body bytes and a
-// shallow clone of the request whose body reads that copy (1.17.0).
-func callbackInput(r *http.Request, body []byte) (*http.Request, []byte) {
+// withCallbackInput gives an app callback its own copy of the body bytes
+// (one copy: the callback's slice and its request's reader share it) and a
+// shallow clone of the request whose body reads that copy (1.17.0). A
+// multipart form the callback parses on its clone (ParseMultipartForm,
+// FormValue, FormFile) can spill file parts to temporary files that net/http
+// would never clean (it cleans only the server's own request): such a form is
+// removed when the callback returns, also after an error or a recovered
+// panic. A form the request already had is inherited, belongs to the server
+// request and is left alone.
+func withCallbackInput(r *http.Request, body []byte, fn func(cr *http.Request, cb []byte)) {
 	var own []byte
 	if body != nil {
 		own = append([]byte(nil), body...)
 	}
+	inherited := r.MultipartForm != nil
 	cr := r.Clone(r.Context())
 	if own != nil {
-		cr.Body = io.NopCloser(bytes.NewReader(append([]byte(nil), own...)))
+		cr.Body = io.NopCloser(bytes.NewReader(own))
 	} else {
 		cr.Body = http.NoBody
 	}
-	return cr, own
+	defer func() {
+		if !inherited && cr.MultipartForm != nil {
+			_ = cr.MultipartForm.RemoveAll()
+		}
+	}()
+	fn(cr, own)
 }
 
 // readAndRestoreBodyErr is readAndRestoreBody that also reports a read error
@@ -381,6 +428,39 @@ func readAndRestoreBodyErr(r *http.Request) ([]byte, error) {
 	}
 	return raw, nil
 }
+
+// readAndRestoreBodyLimited reads at most limit bytes of the body (1.17.0).
+// A declared Content-Length over the limit is refused without reading; a
+// body that turns out longer is refused after limit+1 bytes. On refusal the
+// request's body is replaced by a reader that returns the same
+// *RequestTooLargeError, so nothing downstream reads a prefix of it.
+func readAndRestoreBodyLimited(r *http.Request, limit int64) ([]byte, error) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return nil, nil
+	}
+	if r.ContentLength > limit {
+		_ = r.Body.Close()
+		tooLarge := newRequestTooLargeError(limit)
+		r.Body = io.NopCloser(errReader{tooLarge})
+		return nil, tooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	_ = r.Body.Close()
+	if int64(len(raw)) > limit {
+		tooLarge := newRequestTooLargeError(limit)
+		r.Body = io.NopCloser(errReader{tooLarge})
+		return nil, tooLarge
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // ActionConfirmationFromContext returns the confirmation the hosted service
 // consumed for this call, as stored by middleware, or nil when this call did

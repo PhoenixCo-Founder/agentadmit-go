@@ -313,9 +313,11 @@ type VerifyTelemetry struct {
 	// it from ScopeOptions.ActionMoney.
 	ActionMoney *ActionMoney
 
-	// actionMoneyErr is set by RequestTelemetryWithOptions when the app's
-	// ActionMoney option failed; validation returns it before any request.
-	actionMoneyErr *ActionMoneyOptionError
+	// optionErr is set by RequestTelemetryWithOptions when the app's
+	// ActionMoney option failed (*ActionMoneyOptionError) or the body was
+	// over the route's limit (*RequestTooLargeError); validation returns it
+	// before any request.
+	optionErr error
 }
 
 // contextKey is the unexported type used to store TokenInfo in a

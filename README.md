@@ -598,6 +598,16 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
   its own copy of the body and of the request, so nothing a callback does to
   them changes the digest or what your handler reads. Your function is called
   once per call, and the same values go out on every rate-limit retry.
+- On a route with `ActionSummary` or `ActionMoney` the SDK reads the body
+  before the agent's token is checked (its digest goes on the verify call), so
+  it reads at most `MaxBodyBytes` (default 10 MiB, the cap `net/http` puts on
+  a URL-encoded form body). A larger body is refused before it is buffered:
+  the call fails with `*agentadmit.RequestTooLargeError`, every middleware
+  answers HTTP 413 `request_too_large`, no callback is called and your handler
+  does not run. This limit is new in 1.17.0 and applies to summary-only routes
+  too; set `MaxBodyBytes` higher on a route that takes larger bodies. A
+  multipart form a callback parses on its own copy of the request is removed
+  when the callback returns.
 - Direct callers set `VerifyTelemetry.ActionMoney` themselves; the same checks
   apply before any request.
 - On the retry, give the same three values: a retry whose values differ is
