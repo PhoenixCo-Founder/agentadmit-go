@@ -172,6 +172,10 @@ func insufficientScopePayload(aaErr *agentadmit.AgentAdmitError) map[string]inte
 }
 
 func toEchoError(err error) error {
+	// 1.17.0: the app's own action fields, not the agent's token.
+	if payload := agentadmit.ActionFieldErrorPayload(err); payload != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, payload)
+	}
 	var aaErr *agentadmit.AgentAdmitError
 	if errors.As(err, &aaErr) {
 		switch aaErr.Code {

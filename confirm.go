@@ -95,6 +95,11 @@ type ActionDecline struct {
 	Endpoint        *string `json:"endpoint"`
 	RequestDigest   *string `json:"request_digest"`
 	Summary         *string `json:"summary"`
+	// Amount, Currency and Payee (1.17.0) are set only when the hosted block
+	// has them as JSON strings, and left out of the 403 body otherwise.
+	Amount   *string `json:"amount,omitempty"`
+	Currency *string `json:"currency,omitempty"`
+	Payee    *string `json:"payee,omitempty"`
 }
 
 // ActionConfirmation is the hosted confirm-each-time ceremony staged for one
@@ -124,6 +129,12 @@ type ActionConfirmation struct {
 	Endpoint           *string `json:"endpoint"`
 	RequestDigest      *string `json:"request_digest"`
 	Summary            *string `json:"summary"`
+	// Amount, Currency and Payee (1.17.0) are set only when the hosted block
+	// has them as JSON strings, and left out of the 403 body otherwise, so
+	// the body of an action without money is unchanged.
+	Amount   *string `json:"amount,omitempty"`
+	Currency *string `json:"currency,omitempty"`
+	Payee    *string `json:"payee,omitempty"`
 }
 
 // ActionConfirmationConsumed reports that THIS call was accepted because the
@@ -203,6 +214,21 @@ type ScopeOptions struct {
 	// does not verify it against the request.
 	ActionSummary func(r *http.Request, body []byte) string
 
+	// ActionMoney (1.17.0) returns the amount, currency and optional payee of
+	// THIS action, given the inbound request and its raw body bytes. The
+	// hosted confirmation page shows them in a block of their own above the
+	// summary, and they are part of what the person's passkey signs. The
+	// amount is the one the app reports.
+	//
+	// Return (nil, nil) for an action without money. A returned error, a
+	// panic, incomplete money (empty Amount or Currency) or a value that is
+	// not valid UTF-8 fails the call with *ActionMoneyOptionError (middleware:
+	// HTTP 500 server_error, nothing sent to verify), never a call without
+	// the money. The values are sent exactly as returned. Setting it also
+	// reads the body once (re-buffered for the handler) and sends its digest,
+	// as ActionSummary does; a body that cannot be read fails the call.
+	ActionMoney func(r *http.Request, body []byte) (*ActionMoney, error)
+
 	// ReportOutcome enables the post-handler outcome hook. When true, the
 	// middleware reports only after the app handler returns with a valid HTTP
 	// status and the request context was not canceled. Aborted responses are
@@ -249,13 +275,38 @@ func ActionAttestation(r *http.Request) string {
 // a nil request.
 func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredScopes ...string) *VerifyTelemetry {
 	tel := RequestTelemetry(r, requiredScopes...)
-	if tel == nil || opts.ActionSummary == nil {
+	if tel == nil {
+		if opts.ActionMoney != nil {
+			// A money function with no request to call it on: the call fails
+			// at validation instead of going out without the money.
+			return &VerifyTelemetry{actionMoneyErr: newActionMoneyOptionError(ActionMoneyReasonNoRequest, nil)}
+		}
 		return tel
 	}
-	body := readAndRestoreBody(r)
+	if opts.ActionSummary == nil && opts.ActionMoney == nil {
+		return tel
+	}
+	body, readErr := readAndRestoreBodyErr(r)
+	if opts.ActionMoney != nil && readErr != nil {
+		tel.actionMoneyErr = newActionMoneyOptionError(ActionMoneyReasonNoBody, readErr)
+		return tel
+	}
 	tel.RequestDigest = RequestDigest(body)
-	if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, r, body)); summary != "" {
-		tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
+	if opts.ActionSummary != nil {
+		if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, r, body)); summary != "" {
+			tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
+		}
+	}
+	if opts.ActionMoney != nil {
+		money, failure := readActionMoney(opts.ActionMoney, r, body)
+		if failure == nil {
+			failure = checkActionMoney(money)
+		}
+		if failure != nil {
+			tel.actionMoneyErr = failure
+			return tel
+		}
+		tel.ActionMoney = money
 	}
 	return tel
 }
@@ -279,16 +330,23 @@ func safeActionSummary(summary func(*http.Request, []byte) string, r *http.Reque
 // the hosted service refuses the call rather than confirming a payload the
 // SDK could not see).
 func readAndRestoreBody(r *http.Request) []byte {
+	raw, _ := readAndRestoreBodyErr(r)
+	return raw
+}
+
+// readAndRestoreBodyErr is readAndRestoreBody that also reports a read error
+// (1.17.0: a money route whose body cannot be read fails the call).
+func readAndRestoreBodyErr(r *http.Request) ([]byte, error) {
 	if r == nil || r.Body == nil || r.Body == http.NoBody {
-		return nil
+		return nil, nil
 	}
 	raw, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return raw
+	return raw, nil
 }
 
 // ActionConfirmationFromContext returns the confirmation the hosted service
@@ -335,6 +393,9 @@ func parseActionConfirmation(raw json.RawMessage) *ActionConfirmation {
 		Endpoint:           nullableString(fields["endpoint"]),
 		RequestDigest:      nullableString(fields["request_digest"]),
 		Summary:            nullableString(fields["summary"]),
+		Amount:             nullableString(fields["amount"]),
+		Currency:           nullableString(fields["currency"]),
+		Payee:              nullableString(fields["payee"]),
 	}
 }
 
@@ -365,6 +426,9 @@ func parseActionDecline(raw json.RawMessage) *ActionDecline {
 		Endpoint:        nullableString(fields["endpoint"]),
 		RequestDigest:   nullableString(fields["request_digest"]),
 		Summary:         nullableString(fields["summary"]),
+		Amount:          nullableString(fields["amount"]),
+		Currency:        nullableString(fields["currency"]),
+		Payee:           nullableString(fields["payee"]),
 	}
 }
 

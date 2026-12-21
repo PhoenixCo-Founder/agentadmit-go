@@ -147,6 +147,11 @@ func GetTokenInfo(c *gin.Context) *agentadmit.TokenInfo {
 }
 
 func abortWithError(c *gin.Context, err error) {
+	// 1.17.0: the app's own action fields, not the agent's token.
+	if payload := agentadmit.ActionFieldErrorPayload(err); payload != nil {
+		c.AbortWithStatusJSON(500, payload)
+		return
+	}
 	var aaErr *agentadmit.AgentAdmitError
 	if errors.As(err, &aaErr) {
 		switch aaErr.Code {
