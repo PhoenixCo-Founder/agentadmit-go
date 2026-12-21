@@ -125,7 +125,15 @@ func (e *AgentAdmitError) Error() string {
 }
 
 // Unwrap returns the underlying cause, enabling errors.Is / errors.As chains.
+// For an action-money failure and an unreadable request body the cause is
+// the app's own error or a read error, not part of this verify call: the
+// chain stops here (1.17.0), so an SDK error the app's function returned
+// (another call's confirmation or decline) never reads as this call's. The
+// cause stays on Cause.
 func (e *AgentAdmitError) Unwrap() error {
+	if e.Code == ErrCodeActionMoneyOption || e.Code == ErrCodeRequestBodyUnreadable {
+		return nil
+	}
 	return e.Cause
 }
 

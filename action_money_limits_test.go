@@ -77,7 +77,7 @@ func TestCallbackMultipartFormRemoved(t *testing.T) {
 	for name, opts := range cases {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			t.Setenv("TMPDIR", dir)
+			setTempDir(t, dir)
 			spillDir, entered, spilled = dir, false, false
 			req := multipartPayRequest(t)
 			_ = RequestTelemetryWithOptions(req, opts)
@@ -96,7 +96,7 @@ func TestCallbackMultipartFormRemoved(t *testing.T) {
 // a middleware that buffers would), so the callback really runs.
 func TestCallbackInheritedMultipartFormKept(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
+	setTempDir(t, dir)
 	req := multipartPayRequest(t)
 	raw, _ := io.ReadAll(req.Body)
 	req.Body = io.NopCloser(bytes.NewReader(raw))
@@ -349,7 +349,7 @@ func TestBodyAlreadyReadOrShortFailsLocally(t *testing.T) {
 	}
 	builds := map[string]func(t *testing.T) *http.Request{
 		"multipart parsed earlier": func(t *testing.T) *http.Request {
-			t.Setenv("TMPDIR", t.TempDir())
+			setTempDir(t, t.TempDir())
 			req := multipartPayRequest(t)
 			if err := req.ParseMultipartForm(1 << 20); err != nil {
 				t.Fatal(err)
@@ -473,5 +473,50 @@ func TestWrappedZeroValueReaderError(t *testing.T) {
 	var zero error = &ActionMoneyOptionError{}
 	if errors.Unwrap(zero) != nil {
 		t.Error("zero-value Unwrap is not a literal nil")
+	}
+}
+
+// setTempDir points os.TempDir at dir on every platform (TMPDIR on Unix,
+// TMP and TEMP on Windows) and checks it took.
+func setTempDir(t *testing.T, dir string) {
+	t.Helper()
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(k, dir)
+	}
+	if os.TempDir() != dir {
+		t.Skipf("os.TempDir() = %q, not the test folder", os.TempDir())
+	}
+}
+
+// Go read 7 of #19: an SDK error the app's money function returned (another
+// call's confirmation or decline) does not read as this call's; the outer and
+// base errors still match, and Cause keeps the app's error.
+func TestNestedSDKErrorDoesNotReadAsThisCall(t *testing.T) {
+	nested := map[string]error{
+		"confirmation": &ConfirmationRequiredError{AgentAdmitError: newError(ErrCodeCallRefused, "other", nil)},
+		"decline":      &ConfirmationDeclinedError{AgentAdmitError: newError(ErrCodeCallRefused, "other", nil)},
+	}
+	for name, inner := range nested {
+		t.Run(name, func(t *testing.T) {
+			var captured [][]byte
+			client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+			tel := RequestTelemetryWithOptions(payRequest(`{}`), ScopeOptions{ActionMoney: func(*http.Request, []byte) (*ActionMoney, error) {
+				return nil, fmt.Errorf("charge: %w", inner)
+			}})
+			_, err := client.ValidateWithTelemetry("ag_at_tok", nil, tel)
+			if IsConfirmationRequired(err) || IsConfirmationDeclined(err) {
+				t.Errorf("nested %s reads as this call's", name)
+			}
+			var cr *ConfirmationRequiredError
+			var cd *ConfirmationDeclinedError
+			if errors.As(err, &cr) || errors.As(err, &cd) {
+				t.Errorf("errors.As reaches the nested %s", name)
+			}
+			var outer *ActionMoneyOptionError
+			var base *AgentAdmitError
+			if !errors.As(err, &outer) || !errors.As(err, &base) || base.Cause == nil || !errors.Is(base.Cause, inner) {
+				t.Errorf("outer/base/Cause lost: %v", err)
+			}
+		})
 	}
 }

@@ -394,16 +394,6 @@ func safeActionSummary(summary func(*http.Request, []byte) string, r *http.Reque
 	return summary(r, body)
 }
 
-// readAndRestoreBody reads the whole request body and puts it back on the
-// request, so computing the digest never costs the handler its body. Returns
-// nil when there is no body or it could not be read (no digest is then sent —
-// the hosted service refuses the call rather than confirming a payload the
-// SDK could not see).
-func readAndRestoreBody(r *http.Request) []byte {
-	raw, _ := readAndRestoreBodyErr(r)
-	return raw
-}
-
 // withCallbackInput gives an app callback its own copy of the body bytes
 // (one copy: the callback's slice and its request's reader share it) and a
 // shallow clone of the request whose body reads that copy (1.17.0). A
@@ -431,21 +421,6 @@ func withCallbackInput(r *http.Request, body []byte, fn func(cr *http.Request, c
 		}
 	}()
 	fn(cr, own)
-}
-
-// readAndRestoreBodyErr is readAndRestoreBody that also reports a read error
-// (1.17.0: a money route whose body cannot be read fails the call).
-func readAndRestoreBodyErr(r *http.Request) ([]byte, error) {
-	if r == nil || r.Body == nil || r.Body == http.NoBody {
-		return nil, nil
-	}
-	raw, err := io.ReadAll(r.Body)
-	_ = r.Body.Close()
-	r.Body = io.NopCloser(bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	return raw, nil
 }
 
 // readAndRestoreBodyLimited reads at most limit bytes of the body (1.17.0).
