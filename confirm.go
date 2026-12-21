@@ -441,9 +441,18 @@ func readAndRestoreBodyErr(r *http.Request) ([]byte, error) {
 // A declared Content-Length over the limit is refused without reading; a
 // body that turns out longer is refused after limit+1 bytes. On refusal the
 // request's body is replaced by a reader that returns the same
-// *RequestTooLargeError, so nothing downstream reads a prefix of it.
+// *RequestTooLargeError, so nothing downstream reads a prefix of it. A body
+// shorter than a declared Content-Length (already read by an earlier
+// middleware, or cut short) is a read error, never an empty or partial body.
 func readAndRestoreBodyLimited(r *http.Request, limit int64) ([]byte, error) {
-	if r == nil || r.Body == nil || r.Body == http.NoBody {
+	if r == nil {
+		return nil, nil
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		if r.ContentLength > 0 {
+			// A declared body that is not there (taken by someone else).
+			return nil, errBodyShort
+		}
 		return nil, nil
 	}
 	if r.ContentLength > limit {
@@ -469,6 +478,13 @@ func readAndRestoreBodyLimited(r *http.Request, limit int64) ([]byte, error) {
 		r.Body = io.NopCloser(errReader{tooLarge})
 		return nil, tooLarge
 	}
+	if err == nil && r.ContentLength > 0 && int64(len(raw)) != r.ContentLength {
+		// A clean end before the declared length: an earlier reader (a
+		// middleware that called ParseForm or ParseMultipartForm) took the
+		// body, or it was cut short. The digest would bind what is left, not
+		// the request.
+		err = errBodyShort
+	}
 	if err != nil {
 		// No prefix is installed: whoever reads the body sees the error.
 		r.Body = io.NopCloser(errReader{err})
@@ -477,6 +493,10 @@ func readAndRestoreBodyLimited(r *http.Request, limit int64) ([]byte, error) {
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	return raw, nil
 }
+
+// errBodyShort is the read error for a body shorter than its declared
+// Content-Length (1.17.0).
+var errBodyShort = errors.New("request body shorter than its Content-Length (already read, or cut short)")
 
 type errReader struct{ err error }
 

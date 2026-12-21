@@ -312,3 +312,80 @@ func TestBodyLimitMaxInt64(t *testing.T) {
 		}
 	}
 }
+
+// Go read 4 of #19: a body an earlier middleware already read (ParseForm,
+// ParseMultipartForm) or one that ends cleanly before its Content-Length is
+// never taken as an empty or partial body: no verify, no handler, both
+// options.
+func TestBodyAlreadyReadOrShortFailsLocally(t *testing.T) {
+	summary := func(*http.Request, []byte) string { return "Pay" }
+	money := func(*http.Request, []byte) (*ActionMoney, error) {
+		return &ActionMoney{Amount: "50.00", Currency: "USD"}, nil
+	}
+	builds := map[string]func(t *testing.T) *http.Request{
+		"multipart parsed earlier": func(t *testing.T) *http.Request {
+			t.Setenv("TMPDIR", t.TempDir())
+			req := multipartPayRequest(t)
+			if err := req.ParseMultipartForm(1 << 20); err != nil {
+				t.Fatal(err)
+			}
+			return req
+		},
+		"form parsed earlier": func(t *testing.T) *http.Request {
+			req := payRequest("amount=50.00&currency=USD")
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if err := req.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			return req
+		},
+		"clean EOF before Content-Length": func(t *testing.T) *http.Request {
+			req := payRequest("")
+			req.Body = io.NopCloser(strings.NewReader(`{"amo`))
+			req.ContentLength = 18
+			return req
+		},
+		"declared length, no body": func(t *testing.T) *http.Request {
+			req := payRequest("")
+			req.Body = http.NoBody
+			req.ContentLength = 18
+			return req
+		},
+	}
+	for name, build := range builds {
+		for route, opts := range map[string]ScopeOptions{"summary": {ActionSummary: summary}, "money": {ActionMoney: money}} {
+			t.Run(name+" "+route, func(t *testing.T) {
+				var captured [][]byte
+				client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+				var invoked bool
+				var seen string
+				rec := httptest.NewRecorder()
+				client.MiddlewareWithOptions(opts, "write:payments")(echoBodyHandler(&invoked, &seen)).ServeHTTP(rec, build(t))
+				want := 400
+				if route == "money" {
+					want = 500
+				}
+				if rec.Code != want || invoked || len(captured) != 0 {
+					t.Errorf("status=%d body=%s handler=%v verify=%d", rec.Code, rec.Body.String(), invoked, len(captured))
+				}
+			})
+		}
+	}
+}
+
+// Go read 4 of #19: the embedded error of an unreadable body holds no read
+// error text either; Cause keeps it.
+func TestRequestBodyUnreadableError_EmbeddedErrorHoldsNoCause(t *testing.T) {
+	req := payRequest("")
+	req.ContentLength = -1
+	req.Body = io.NopCloser(&prefixThenError{data: []byte("x"), err: errors.New("SECRET-READ")})
+	tel := RequestTelemetryWithOptions(req, ScopeOptions{ActionSummary: func(*http.Request, []byte) string { return "Pay" }})
+	var outer *RequestBodyUnreadableError
+	var base *AgentAdmitError
+	if !errors.As(tel.optionErr, &outer) || !errors.As(tel.optionErr, &base) || base.Cause == nil || !strings.Contains(base.Cause.Error(), "SECRET") {
+		t.Fatalf("err = %v", tel.optionErr)
+	}
+	if strings.Contains(outer.Error(), "SECRET") || strings.Contains(base.Error(), "SECRET") {
+		t.Errorf("Error() holds the read error: %q / %q", outer.Error(), base.Error())
+	}
+}

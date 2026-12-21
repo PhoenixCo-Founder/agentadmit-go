@@ -117,7 +117,8 @@ func (e *AgentAdmitError) Error() string {
 	// 1.17.0: the cause of an action-money failure is the app's own error,
 	// which can hold invoice or customer details: it stays on Cause and out
 	// of the text, also when a caller formats the embedded *AgentAdmitError.
-	if e.Cause != nil && e.Code != ErrCodeActionMoneyOption {
+	// The same holds for an unreadable request body (the read error).
+	if e.Cause != nil && e.Code != ErrCodeActionMoneyOption && e.Code != ErrCodeRequestBodyUnreadable {
 		return fmt.Sprintf("agentadmit [%s]: %s: %v", e.Code, e.Message, e.Cause)
 	}
 	return fmt.Sprintf("agentadmit [%s]: %s", e.Code, e.Message)

@@ -600,8 +600,11 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
   once per call, and the same values go out on every rate-limit retry.
 - On a route with `ActionSummary` or `ActionMoney` the SDK reads the body
   before the agent's token is checked (its digest goes on the verify call), so
-  it reads at most `MaxBodyBytes` (default 10 MiB, the cap `net/http` puts on
-  a URL-encoded form body). A larger body is refused before it is buffered:
+  on a request that carries an AgentAdmit token it accepts a body of at most
+  `MaxBodyBytes` (default 10 MiB, the cap `net/http` puts on a URL-encoded
+  form body; it reads one byte more to tell a longer body). Requests without
+  a token pass through the middleware unread and unlimited, as before. A
+  larger body is refused before it is buffered:
   the call fails with `*agentadmit.RequestTooLargeError`, every middleware
   answers HTTP 413 `request_too_large`, no callback is called and your handler
   does not run. This limit is new in 1.17.0 and applies to summary-only routes
@@ -611,9 +614,13 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
 - A body that cannot be read in full on such a route (an `http.MaxBytesReader`
   of your own with a lower limit, a dropped connection) is not passed on as
   if it were whole: over your own limit is HTTP 413 `request_too_large`, any
-  other read error on a summary-only route is HTTP 400 `invalid_request`
+  other read error, or a body shorter than its `Content-Length` (a middleware
+  ahead of this one already read it), on a summary-only route is HTTP 400
+  `invalid_request`
   (`*agentadmit.RequestBodyUnreadableError`), and on a money route it is the
   money error above. Nothing is sent to verify and your handler does not run.
+  Put this middleware ahead of anything that reads the body: a body read
+  earlier and of unknown length cannot be told from an empty one.
 - Direct callers set `VerifyTelemetry.ActionMoney` themselves; the same checks
   apply before any request.
 - On the retry, give the same three values: a retry whose values differ is
