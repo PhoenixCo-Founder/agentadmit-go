@@ -178,7 +178,12 @@ type ConfirmationRequiredError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *ConfirmationRequiredError) Unwrap() error { return e.AgentAdmitError }
+func (e *ConfirmationRequiredError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 // IsConfirmationRequired reports whether err is a confirm-each-time refusal
 // carrying a staged confirmation ceremony.
@@ -198,7 +203,12 @@ type ConfirmationDeclinedError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *ConfirmationDeclinedError) Unwrap() error { return e.AgentAdmitError }
+func (e *ConfirmationDeclinedError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 // IsConfirmationDeclined reports whether err is a confirm-each-time refusal
 // carrying the user's decline for this exact action.

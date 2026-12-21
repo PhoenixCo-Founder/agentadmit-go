@@ -50,9 +50,15 @@ func tempEntries(t *testing.T, dir string) int {
 // when the callback returns: after success, after an error, after a panic,
 // for the summary and for the money callback.
 func TestCallbackMultipartFormRemoved(t *testing.T) {
+	var spillDir string
+	var entered, spilled bool
 	parse := func(r *http.Request) {
+		entered = true
 		if err := r.ParseMultipartForm(0); err != nil { // 0: every file part to disk
 			t.Errorf("ParseMultipartForm: %v", err)
+		}
+		if entries, _ := os.ReadDir(spillDir); len(entries) > 0 {
+			spilled = true
 		}
 	}
 	cases := map[string]ScopeOptions{
@@ -72,8 +78,12 @@ func TestCallbackMultipartFormRemoved(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("TMPDIR", dir)
+			spillDir, entered, spilled = dir, false, false
 			req := multipartPayRequest(t)
 			_ = RequestTelemetryWithOptions(req, opts)
+			if !entered || !spilled {
+				t.Fatalf("callback entered=%v file spilled=%v", entered, spilled)
+			}
 			if n := tempEntries(t, dir); n != 0 {
 				t.Errorf("%d temporary file(s) left after the callback", n)
 			}
@@ -423,5 +433,45 @@ func TestWrappedReaderSizeErrorIsAReadError(t *testing.T) {
 	}
 	if status, _ := RequestBodyErrorPayload(tel.optionErr); status != 400 {
 		t.Errorf("status = %d", status)
+	}
+}
+
+type wrappingZeroReader struct{}
+
+func (wrappingZeroReader) Read([]byte) (int, error) {
+	return 0, fmt.Errorf("proxy: %w", &RequestTooLargeError{})
+}
+
+// Go read 6 of #19: a reader error wrapping a zero-value SDK error does not
+// panic on either path (summary 400, money 500).
+func TestWrappedZeroValueReaderError(t *testing.T) {
+	for route, opts := range map[string]ScopeOptions{
+		"summary": {ActionSummary: func(*http.Request, []byte) string { return "Pay" }},
+		"money": {ActionMoney: func(*http.Request, []byte) (*ActionMoney, error) {
+			return &ActionMoney{Amount: "50.00", Currency: "USD"}, nil
+		}},
+	} {
+		t.Run(route, func(t *testing.T) {
+			var captured [][]byte
+			client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+			req := payRequest("")
+			req.ContentLength = -1
+			req.Body = io.NopCloser(wrappingZeroReader{})
+			var invoked bool
+			var seen string
+			rec := httptest.NewRecorder()
+			client.MiddlewareWithOptions(opts, "write:payments")(echoBodyHandler(&invoked, &seen)).ServeHTTP(rec, req)
+			want := 400
+			if route == "money" {
+				want = 500
+			}
+			if rec.Code != want || invoked || len(captured) != 0 {
+				t.Errorf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+	var zero error = &ActionMoneyOptionError{}
+	if errors.Unwrap(zero) != nil {
+		t.Error("zero-value Unwrap is not a literal nil")
 	}
 }

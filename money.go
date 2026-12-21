@@ -84,7 +84,12 @@ type ActionMoneyOptionError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *ActionMoneyOptionError) Unwrap() error { return e.AgentAdmitError }
+func (e *ActionMoneyOptionError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 // Error is the fixed text only: the app's own error (Cause) can hold invoice
 // or customer details, so it is left out of the string and stays on Cause.
@@ -116,7 +121,12 @@ type ActionFieldsRejectedError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *ActionFieldsRejectedError) Unwrap() error { return e.AgentAdmitError }
+func (e *ActionFieldsRejectedError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 // actionFieldNames are the names the hosted verify route can list in
 // invalid_fields for an action field: its own three, and the action-sessions
@@ -177,7 +187,12 @@ type RequestTooLargeError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *RequestTooLargeError) Unwrap() error { return e.AgentAdmitError }
+func (e *RequestTooLargeError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 func newRequestTooLargeError(limit int64) *RequestTooLargeError {
 	return &RequestTooLargeError{
@@ -201,7 +216,12 @@ type RequestBodyUnreadableError struct {
 }
 
 // Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
-func (e *RequestBodyUnreadableError) Unwrap() error { return e.AgentAdmitError }
+func (e *RequestBodyUnreadableError) Unwrap() error {
+	if e == nil || e.AgentAdmitError == nil {
+		return nil // a literal nil, never a typed nil *AgentAdmitError
+	}
+	return e.AgentAdmitError
+}
 
 // Error is the fixed text only.
 func (e *RequestBodyUnreadableError) Error() string {

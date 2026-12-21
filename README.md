@@ -548,8 +548,9 @@ sends them as `action_amount`, `action_currency` and `action_payee` on the
 verify call. The hosted page shows them in a block of their own above your
 summary, under the caption "Amount and payee as reported by {your app}.", and
 the amount, currency and payee the person approved are part of what their
-passkey signs. A call that is not a payment gives no `ActionMoney`, and
-nothing about it changes.
+passkey signs. A call that is not a payment gives no `ActionMoney`, and no
+money fields are sent for it; the body limit and read checks below are new
+in 1.17.0 on every route with `ActionSummary` or `ActionMoney`.
 
 ```go
 pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
