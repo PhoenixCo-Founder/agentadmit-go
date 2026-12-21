@@ -82,25 +82,40 @@ func TestCallbackMultipartFormRemoved(t *testing.T) {
 }
 
 // A form the server request already parsed belongs to the server request:
-// the SDK leaves its files alone.
+// the SDK leaves its files alone. The body is restored after the parse (as
+// a middleware that buffers would), so the callback really runs.
 func TestCallbackInheritedMultipartFormKept(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
 	req := multipartPayRequest(t)
+	raw, _ := io.ReadAll(req.Body)
+	req.Body = io.NopCloser(bytes.NewReader(raw))
 	if err := req.ParseMultipartForm(0); err != nil {
 		t.Fatal(err)
 	}
+	req.Body = io.NopCloser(bytes.NewReader(raw))
 	t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
 	if tempEntries(t, dir) == 0 {
 		t.Fatal("setup: no file spilled")
 	}
-	_ = RequestTelemetryWithOptions(req, ScopeOptions{ActionSummary: func(r *http.Request, _ []byte) string {
-		_, _, _ = r.FormFile("invoice")
+	ran := false
+	tel := RequestTelemetryWithOptions(req, ScopeOptions{ActionSummary: func(r *http.Request, _ []byte) string {
+		ran = true
+		if f, _, err := r.FormFile("invoice"); err == nil {
+			_ = f.Close()
+		} else {
+			t.Errorf("callback FormFile: %v", err)
+		}
 		return "Pay"
 	}})
-	if tempEntries(t, dir) == 0 {
-		t.Error("the server request's own form files were removed")
+	if !ran || tel.optionErr != nil {
+		t.Fatalf("callback ran=%v err=%v", ran, tel.optionErr)
 	}
+	f, err := req.MultipartForm.File["invoice"][0].Open()
+	if err != nil {
+		t.Fatalf("the server request's own form file was removed: %v", err)
+	}
+	_ = f.Close()
 }
 
 type unsizedReader struct{ r io.Reader }
@@ -387,5 +402,26 @@ func TestRequestBodyUnreadableError_EmbeddedErrorHoldsNoCause(t *testing.T) {
 	}
 	if strings.Contains(outer.Error(), "SECRET") || strings.Contains(base.Error(), "SECRET") {
 		t.Errorf("Error() holds the read error: %q / %q", outer.Error(), base.Error())
+	}
+}
+
+type wrappingErrorReader struct{}
+
+func (wrappingErrorReader) Read([]byte) (int, error) {
+	return 0, fmt.Errorf("proxy: %w", newRequestTooLargeError(5))
+}
+
+// Go read 5 of #19: an error a custom reader wraps around a size error is a
+// read error (400 on a summary-only route), not the SDK's own 413.
+func TestWrappedReaderSizeErrorIsAReadError(t *testing.T) {
+	req := payRequest("")
+	req.ContentLength = -1
+	req.Body = io.NopCloser(wrappingErrorReader{})
+	tel := RequestTelemetryWithOptions(req, ScopeOptions{ActionSummary: func(*http.Request, []byte) string { return "Pay" }})
+	if _, ok := tel.optionErr.(*RequestBodyUnreadableError); !ok {
+		t.Fatalf("err = %T %v", tel.optionErr, tel.optionErr)
+	}
+	if status, _ := RequestBodyErrorPayload(tel.optionErr); status != 400 {
+		t.Errorf("status = %d", status)
 	}
 }

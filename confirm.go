@@ -319,8 +319,9 @@ func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredSco
 		limit = DefaultMaxActionBodyBytes
 	}
 	body, readErr := readAndRestoreBodyLimited(r, limit)
-	var tooLarge *RequestTooLargeError
-	if errors.As(readErr, &tooLarge) {
+	// The SDK's own size refusal is returned as is; an error a custom body
+	// reader wraps is a read error like any other.
+	if tooLarge, ok := readErr.(*RequestTooLargeError); ok {
 		// Fail closed: no digest, no callback, and the handler (which the
 		// middleware does not run) gets no prefix of the body.
 		tel.optionErr = tooLarge

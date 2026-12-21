@@ -602,8 +602,10 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
   before the agent's token is checked (its digest goes on the verify call), so
   on a request that carries an AgentAdmit token it accepts a body of at most
   `MaxBodyBytes` (default 10 MiB, the cap `net/http` puts on a URL-encoded
-  form body; it reads one byte more to tell a longer body). Requests without
-  a token pass through the middleware unread and unlimited, as before. A
+  form body; it reads one byte more to tell a longer body). On the optional
+  middleware (`MiddlewareWithOptions`) a request without a token passes
+  through unread and unlimited, as before; the required-agent variants answer
+  it with 401 without reading the body. A
   larger body is refused before it is buffered:
   the call fails with `*agentadmit.RequestTooLargeError`, every middleware
   answers HTTP 413 `request_too_large`, no callback is called and your handler
