@@ -181,20 +181,52 @@ func (e *RequestTooLargeError) Unwrap() error { return e.AgentAdmitError }
 
 func newRequestTooLargeError(limit int64) *RequestTooLargeError {
 	return &RequestTooLargeError{
-		AgentAdmitError: newError(ErrCodeRequestTooLarge, "The request body is larger than this route accepts, so the call was not sent.", nil),
+		AgentAdmitError: newError(ErrCodeRequestTooLarge, requestTooLargeMessage, nil),
 		Limit:           limit,
 	}
 }
 
-// RequestTooLargePayload returns the HTTP 413 body for a
-// *RequestTooLargeError, or nil for any other error. The net/http, gin and
-// echo middleware use it, so the body is the same in all three.
-func RequestTooLargePayload(err error) map[string]interface{} {
-	var tooLarge *RequestTooLargeError
-	if errors.As(err, &tooLarge) {
-		return map[string]interface{}{"error": "request_too_large", "error_description": tooLarge.Message}
+// ErrCodeRequestBodyUnreadable is the Code of *RequestBodyUnreadableError
+// (1.17.0).
+const ErrCodeRequestBodyUnreadable ErrorCode = "request_body_unreadable"
+
+// RequestBodyUnreadableError reports that the request body on a
+// summary-only confirm-each-time route could not be read (1.17.0; a money
+// route reports *ActionMoneyOptionError with reason no_body). Nothing was
+// sent to the hosted service and the handler is not run: a body cut short
+// must never reach it as if whole. Every middleware answers HTTP 400
+// invalid_request. The read error is on Cause and out of the text.
+type RequestBodyUnreadableError struct {
+	*AgentAdmitError
+}
+
+// Unwrap exposes the embedded *AgentAdmitError to errors.As / errors.Is.
+func (e *RequestBodyUnreadableError) Unwrap() error { return e.AgentAdmitError }
+
+// Error is the fixed text only.
+func (e *RequestBodyUnreadableError) Error() string {
+	return fmt.Sprintf("agentadmit [%s]: %s", e.Code, e.Message)
+}
+
+const requestBodyUnreadableMessage = "The request body could not be read, so the call was not sent."
+
+const requestTooLargeMessage = "The request body is larger than this route accepts, so the call was not sent."
+
+// RequestBodyErrorPayload returns the status and body for a request-body
+// failure the SDK itself produced: 413 request_too_large for
+// *RequestTooLargeError, 400 invalid_request for *RequestBodyUnreadableError,
+// or (0, nil) for any other error. It looks at the error itself only, never
+// at its causes (an error the app wrapped is not an SDK size refusal), and
+// the text is fixed. The net/http, gin and echo middleware use it, so the
+// body is the same in all three.
+func RequestBodyErrorPayload(err error) (int, map[string]interface{}) {
+	switch err.(type) {
+	case *RequestTooLargeError:
+		return 413, map[string]interface{}{"error": "request_too_large", "error_description": requestTooLargeMessage}
+	case *RequestBodyUnreadableError:
+		return 400, map[string]interface{}{"error": "invalid_request", "error_description": requestBodyUnreadableMessage}
 	}
-	return nil
+	return 0, nil
 }
 
 // ActionFieldErrorPayload returns the HTTP 500 server_error body for an

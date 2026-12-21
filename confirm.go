@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 )
@@ -325,8 +326,15 @@ func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredSco
 		tel.optionErr = tooLarge
 		return tel
 	}
-	if opts.ActionMoney != nil && readErr != nil {
-		tel.optionErr = newActionMoneyOptionError(ActionMoneyReasonNoBody, readErr)
+	if readErr != nil {
+		// A body cut short (an upstream http.MaxBytesReader, a dropped
+		// connection) never reaches the callbacks, the verify call or the
+		// handler as if it were whole.
+		if opts.ActionMoney != nil {
+			tel.optionErr = newActionMoneyOptionError(ActionMoneyReasonNoBody, readErr)
+		} else {
+			tel.optionErr = &RequestBodyUnreadableError{AgentAdmitError: newError(ErrCodeRequestBodyUnreadable, requestBodyUnreadableMessage, readErr)}
+		}
 		return tel
 	}
 	tel.RequestDigest = RequestDigest(body)
@@ -444,17 +452,29 @@ func readAndRestoreBodyLimited(r *http.Request, limit int64) ([]byte, error) {
 		r.Body = io.NopCloser(errReader{tooLarge})
 		return nil, tooLarge
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	// One byte past the limit tells "longer" from "exactly the limit"; at
+	// math.MaxInt64 no body can be longer, and limit+1 would wrap.
+	lookahead := limit
+	if limit < math.MaxInt64 {
+		lookahead = limit + 1
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, lookahead))
 	_ = r.Body.Close()
-	if int64(len(raw)) > limit {
+	var upstream *http.MaxBytesError
+	if int64(len(raw)) > limit || errors.As(err, &upstream) {
 		tooLarge := newRequestTooLargeError(limit)
+		if upstream != nil {
+			tooLarge.Limit = upstream.Limit
+		}
 		r.Body = io.NopCloser(errReader{tooLarge})
 		return nil, tooLarge
 	}
-	r.Body = io.NopCloser(bytes.NewReader(raw))
 	if err != nil {
+		// No prefix is installed: whoever reads the body sees the error.
+		r.Body = io.NopCloser(errReader{err})
 		return nil, err
 	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
 	return raw, nil
 }
 

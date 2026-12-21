@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -209,3 +210,105 @@ func TestActionMoneyOptionError_EmbeddedErrorHoldsNoCause(t *testing.T) {
 }
 
 func decodeInto(raw []byte, v interface{}) error { return json.Unmarshal(raw, v) }
+
+// Go read 3 of #19: an app error that wraps an SDK size error is still the
+// app's money failure (fixed 500, no app text); a zero-value nested size
+// error does not panic.
+func TestWrappedSizeErrorIsTheAppsMoneyFailure(t *testing.T) {
+	nested := map[string]error{
+		"with message": &RequestTooLargeError{AgentAdmitError: &AgentAdmitError{Code: ErrCodeRequestTooLarge, Message: "INV-SECRET-7"}},
+		"zero value":   &RequestTooLargeError{},
+	}
+	for name, inner := range nested {
+		t.Run(name, func(t *testing.T) {
+			var captured [][]byte
+			client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+			opts := ScopeOptions{ActionMoney: func(*http.Request, []byte) (*ActionMoney, error) {
+				return nil, fmt.Errorf("lookup: %w", inner)
+			}}
+			var invoked bool
+			var seen string
+			rec := httptest.NewRecorder()
+			client.MiddlewareWithOptions(opts, "write:payments")(echoBodyHandler(&invoked, &seen)).ServeHTTP(rec, payRequest(`{}`))
+			if rec.Code != 500 || !strings.Contains(rec.Body.String(), `"server_error"`) || strings.Contains(rec.Body.String(), "SECRET") || invoked || len(captured) != 0 {
+				t.Errorf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+type prefixThenError struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (p *prefixThenError) Read(b []byte) (int, error) {
+	if p.done {
+		return 0, p.err
+	}
+	p.done = true
+	return copy(b, p.data), nil
+}
+
+// Go read 3 of #19: a body cut short upstream never reaches the verify call
+// or the handler as if whole, summary-only routes included, even when the
+// hosted service would answer active.
+func TestBodyCutShortFailsLocally(t *testing.T) {
+	summary := func(*http.Request, []byte) string { return "Pay" }
+	cases := []struct {
+		name   string
+		body   func(w http.ResponseWriter) io.ReadCloser
+		status int
+		code   string
+	}{
+		{"upstream MaxBytesReader", func(w http.ResponseWriter) io.ReadCloser {
+			return http.MaxBytesReader(w, io.NopCloser(unsizedReader{strings.NewReader("0123456789")}), 4)
+		}, 413, "request_too_large"},
+		{"read error after a prefix", func(http.ResponseWriter) io.ReadCloser {
+			return io.NopCloser(&prefixThenError{data: []byte(`{"amo`), err: io.ErrUnexpectedEOF})
+		}, 400, "invalid_request"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var captured [][]byte
+			client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+			var invoked bool
+			var seen string
+			rec := httptest.NewRecorder()
+			req := payRequest("")
+			req.ContentLength = -1
+			req.Body = c.body(rec)
+			client.MiddlewareWithOptions(ScopeOptions{ActionSummary: summary}, "write:payments")(echoBodyHandler(&invoked, &seen)).ServeHTTP(rec, req)
+			var body map[string]interface{}
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if rec.Code != c.status || body["error"] != c.code || invoked || len(captured) != 0 {
+				t.Errorf("status=%d body=%s handler=%v verify=%d", rec.Code, rec.Body.String(), invoked, len(captured))
+			}
+		})
+	}
+}
+
+// Go read 3 of #19: MaxBodyBytes at math.MaxInt64 reads the body whole
+// (limit+1 would wrap).
+func TestBodyLimitMaxInt64(t *testing.T) {
+	var captured [][]byte
+	client := newScriptedClient(t, []scriptedReply{{200, moneyOKResponse}}, &captured, 0)
+	payload := `{"amount":"50.00"}`
+	var cbSaw string
+	opts := ScopeOptions{MaxBodyBytes: math.MaxInt64, ActionSummary: func(_ *http.Request, b []byte) string { cbSaw = string(b); return "Pay" }}
+	for _, declared := range []bool{true, false} {
+		req := payRequest(payload)
+		if !declared {
+			req.Body = io.NopCloser(unsizedReader{strings.NewReader(payload)})
+			req.ContentLength = -1
+		}
+		var invoked bool
+		var seen string
+		rec := httptest.NewRecorder()
+		client.MiddlewareWithOptions(opts, "write:payments")(echoBodyHandler(&invoked, &seen)).ServeHTTP(rec, req)
+		if rec.Code != 200 || seen != payload || cbSaw != payload || decodeMap(t, captured[len(captured)-1])["request_digest"] != sha256Of(payload) {
+			t.Errorf("declared=%v: status=%d handler=%q callback=%q", declared, rec.Code, seen, cbSaw)
+		}
+	}
+}

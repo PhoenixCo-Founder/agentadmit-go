@@ -608,6 +608,12 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
   too; set `MaxBodyBytes` higher on a route that takes larger bodies. A
   multipart form a callback parses on its own copy of the request is removed
   when the callback returns.
+- A body that cannot be read in full on such a route (an `http.MaxBytesReader`
+  of your own with a lower limit, a dropped connection) is not passed on as
+  if it were whole: over your own limit is HTTP 413 `request_too_large`, any
+  other read error on a summary-only route is HTTP 400 `invalid_request`
+  (`*agentadmit.RequestBodyUnreadableError`), and on a money route it is the
+  money error above. Nothing is sent to verify and your handler does not run.
 - Direct callers set `VerifyTelemetry.ActionMoney` themselves; the same checks
   apply before any request.
 - On the retry, give the same three values: a retry whose values differ is
