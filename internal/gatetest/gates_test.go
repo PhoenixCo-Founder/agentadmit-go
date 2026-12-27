@@ -901,6 +901,7 @@ func TestGinAReportedCallKeepsItsResponseController(t *testing.T) {
 		got <- http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(time.Minute))
 	})
 	server := httptest.NewServer(e)
+	defer server.Close()
 	r, _ := http.NewRequest("POST", server.URL+"/x", nil)
 	r.Header.Set("Authorization", agent)
 	res, err := http.DefaultClient.Do(r)
@@ -908,7 +909,47 @@ func TestGinAReportedCallKeepsItsResponseController(t *testing.T) {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	server.Close()
 	want(t, "status", res.StatusCode, 200)
-	want(t, "error", <-got, nil)
+	select {
+	case err := <-got:
+		want(t, "error", err, nil)
+	default:
+		t.Error("the handler did not run")
+	}
+}
+
+// buffering holds everything back until its middleware decides.
+type buffering struct {
+	gin.ResponseWriter
+	body bytes.Buffer
+}
+
+func (b *buffering) Write(p []byte) (int, error)       { return b.body.Write(p) }
+func (b *buffering) WriteString(s string) (int, error) { return b.body.WriteString(s) }
+func (b *buffering) WriteHeaderNow()                   {}
+
+func TestGinABufferedAnswerIsNotSentYet(t *testing.T) {
+	for _, path := range []string{"/x", "/scope"} {
+		t.Run(path, func(t *testing.T) {
+			h, c := newHosted(t)
+			e := gin.New()
+			e.Use(func(c *gin.Context) {
+				under := c.Writer
+				c.Writer = &buffering{ResponseWriter: under}
+				c.Next()
+				want(t, "too early", h.reported(), []string{})
+				c.Writer = under // the commit failed: the buffered answer is dropped
+				c.JSON(500, gin.H{})
+			})
+			handler := func(c *gin.Context) { c.JSON(200, gin.H{}) }
+			e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), handler)
+			e.POST("/scope", aggin.MiddlewareWithOptions(c, aa.ScopeOptions{ReportOutcome: true}, scope), handler)
+			r := httptest.NewRequest("POST", path, nil)
+			r.Header.Set("Authorization", agent)
+			w := httptest.NewRecorder()
+			e.ServeHTTP(w, r)
+			want(t, "status", w.Code, 500)
+			want(t, "outcomes", h.reported(), []string{})
+		})
+	}
 }

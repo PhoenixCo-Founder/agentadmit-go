@@ -55,7 +55,8 @@ func (w *watchedWriter) settle() {
 func (w *watchedWriter) send(write func()) {
 	before := w.Written()
 	write()
-	w.seen = w.seen || !before
+	// A writer in front that buffers takes the bytes and has sent nothing yet.
+	w.seen = w.seen || !before && w.Written()
 	w.settle()
 }
 
