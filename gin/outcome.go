@@ -34,7 +34,9 @@ func watch(ctx context.Context, c *gin.Context, client *agentadmit.Client, audit
 // done reports the call by the status really sent, once the chain behind the
 // gate has returned. A chain that returned without writing left that status
 // open: a middleware in front may write another one, for example after a
-// failed commit. The report then waits for the write.
+// failed commit. The report then waits for the write. That needs a Written
+// that says whether the response was sent; a buffering writer in front that
+// answers true for bytes it still holds is reported too early.
 //
 // A status that is only set and never written, c.Status(204), is sent by Gin
 // itself after every middleware has returned, where no middleware can see it.

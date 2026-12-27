@@ -935,8 +935,10 @@ func TestGinABufferedAnswerIsNotSentYet(t *testing.T) {
 			e := gin.New()
 			e.Use(func(c *gin.Context) {
 				under := c.Writer
-				c.Writer = &buffering{ResponseWriter: under}
+				held := &buffering{ResponseWriter: under}
+				c.Writer = held
 				c.Next()
+				want(t, "held back", held.body.String(), "{}")
 				want(t, "too early", h.reported(), []string{})
 				c.Writer = under // the commit failed: the buffered answer is dropped
 				c.JSON(500, gin.H{})
