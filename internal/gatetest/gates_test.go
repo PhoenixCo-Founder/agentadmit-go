@@ -3,6 +3,7 @@
 package gatetest
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -663,12 +665,9 @@ func TestAStatusLeftOpenIsReportedWhenItIsSent(t *testing.T) {
 					switch {
 					case failed:
 						want(t, "status", res.StatusCode, 500)
-					case name == "gin": // Gin sends the status the handler only set
+					case name == "gin": // Gin sends it after every middleware: not seen
 						want(t, "status", res.StatusCode, 204)
-						expected = []string{"row-1 executed 2xx"}
-						for i := 0; i < 200 && len(h.reported()) == 0; i++ {
-							time.Sleep(10 * time.Millisecond)
-						}
+						expected = []string{}
 					default: // nobody answered through Echo
 						want(t, "status", res.StatusCode, 200)
 						expected = []string{}
@@ -725,7 +724,9 @@ func TestGinEveryWayAMiddlewareInFrontCanAnswer(t *testing.T) {
 		handler, front gin.HandlerFunc
 		want           []string
 	}{
-		"a status only":      {status, func(c *gin.Context) { c.Status(500) }, ended},
+		"a status only":      {status, func(c *gin.Context) { c.Status(500) }, []string{}},
+		"stopped, a status":  {stopped, func(c *gin.Context) { c.Status(500) }, []string{}},
+		"sent by itself":     {func(c *gin.Context) { c.Status(204); c.Writer.WriteHeaderNow() }, nothing, []string{"row-1 executed 2xx"}},
 		"a header":           {stopped, func(c *gin.Context) { c.AbortWithStatus(500) }, ended},
 		"a flush":            {stopped, func(c *gin.Context) { c.Status(500); c.Writer.Flush() }, ended},
 		"a string":           {stopped, func(c *gin.Context) { c.Status(500); c.Writer.WriteString("x") }, ended},
@@ -736,6 +737,7 @@ func TestGinEveryWayAMiddlewareInFrontCanAnswer(t *testing.T) {
 			if conn, _, err := c.Writer.Hijack(); err == nil {
 				conn.Close()
 			}
+			c.Writer.WriteString("x") // refused: the connection is no longer Gin's
 		}, []string{}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -745,11 +747,8 @@ func TestGinEveryWayAMiddlewareInFrontCanAnswer(t *testing.T) {
 			e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), tc.handler)
 			done := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// Ended here, before the test goes on, as net/http does after it.
-				ctx, end := context.WithCancel(r.Context())
 				defer close(done)
-				defer end()
-				e.ServeHTTP(w, r.WithContext(ctx))
+				e.ServeHTTP(w, r)
 			}))
 			defer server.Close()
 			r, _ := http.NewRequest("POST", server.URL+"/x", nil)
@@ -758,10 +757,6 @@ func TestGinEveryWayAMiddlewareInFrontCanAnswer(t *testing.T) {
 				res.Body.Close()
 			}
 			<-done
-			for i := 0; i < 200 && len(tc.want) > 0 && len(h.reported()) == 0; i++ {
-				time.Sleep(10 * time.Millisecond)
-			}
-			time.Sleep(20 * time.Millisecond) // a report nobody should send has had its time
 			want(t, "outcomes", h.reported(), tc.want)
 		})
 	}
@@ -777,4 +772,92 @@ func TestGinReportsNothingWrittenAfterTheCallerLeft(t *testing.T) {
 	r.Header.Set("Authorization", agent)
 	e.ServeHTTP(httptest.NewRecorder(), r)
 	want(t, "outcomes", h.reported(), []string{})
+}
+
+func TestGinASavedWriterIsNotMistakenForTheHandlersStatus(t *testing.T) {
+	h, c := newHosted(t)
+	e := gin.New()
+	e.Use(func(c *gin.Context) {
+		saved := c.Writer
+		c.Next()
+		saved.WriteHeader(500)
+		saved.WriteHeaderNow()
+	})
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) { c.Status(204) })
+	r := httptest.NewRequest("POST", "/x", nil)
+	r.Header.Set("Authorization", agent)
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, r)
+	want(t, "status", w.Code, 500)
+	want(t, "outcomes", h.reported(), []string{})
+}
+
+func TestGinCancelingIsNotAnAnswer(t *testing.T) {
+	h, c := newHosted(t)
+	ctx, leave := context.WithCancel(context.Background())
+	e := gin.New()
+	e.Use(func(c *gin.Context) { c.Next(); leave(); c.JSON(500, gin.H{}) })
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) { c.Status(204) })
+	r := httptest.NewRequest("POST", "/x", nil).WithContext(ctx)
+	r.Header.Set("Authorization", agent)
+	e.ServeHTTP(httptest.NewRecorder(), r)
+	want(t, "outcomes", h.reported(), []string{})
+}
+
+func TestGinAFailedHijackLeavesTheAnswerToBeReported(t *testing.T) {
+	h, c := newHosted(t)
+	e := gin.New()
+	e.Use(func(c *gin.Context) {
+		c.Next()
+		if _, _, err := c.Writer.Hijack(); err == nil {
+			t.Error("the hijack worked")
+		}
+		c.JSON(500, gin.H{})
+	})
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) { c.Abort() })
+	r := httptest.NewRequest("POST", "/x", nil)
+	r.Header.Set("Authorization", agent)
+	w := httptest.NewRecorder()
+	e.ServeHTTP(refusingHijacker{w}, r)
+	want(t, "status", w.Code, 200) // Gin closes the status with any hijack
+	want(t, "outcomes", h.reported(), []string{"row-1 executed 2xx"})
+}
+
+type refusingHijacker struct{ *httptest.ResponseRecorder }
+
+func (refusingHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, errors.New("no")
+}
+
+// An agent's call, and behind it, with the credential removed, a person's.
+func TestAPersonsCallInsideAnAgentsReportsNothingOfItsOwn(t *testing.T) {
+	for _, outer := range []gateSpec{consentGate(), consentGate(quiet)} {
+		expected := []string{}
+		if outer.consent.ReportOutcome {
+			expected = []string{"row-1 executed 2xx"}
+		}
+		t.Run(fmt.Sprint("gin ", outer.consent.ReportOutcome), func(t *testing.T) {
+			h, c := newHosted(t)
+			e := gin.New()
+			e.POST("/x", aggin.CallerConsent(c, *outer.consent), func(c *gin.Context) { c.Request.Header.Del("Authorization") },
+				aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) { c.JSON(200, gin.H{}) })
+			r := httptest.NewRequest("POST", "/x", nil)
+			r.Header.Set("Authorization", agent)
+			e.ServeHTTP(httptest.NewRecorder(), r)
+			want(t, "outcomes", h.reported(), expected)
+		})
+		t.Run(fmt.Sprint("echo ", outer.consent.ReportOutcome), func(t *testing.T) {
+			h, c := newHosted(t)
+			e := echo.New()
+			drop := func(next echo.HandlerFunc) echo.HandlerFunc {
+				return func(c echo.Context) error { c.Request().Header.Del("Authorization"); return next(c) }
+			}
+			e.POST("/x", func(c echo.Context) error { return c.JSON(200, map[string]any{}) },
+				agecho.CallerConsent(c, *outer.consent), drop, agecho.CallerConsent(c, *consentGate().consent))
+			r := httptest.NewRequest("POST", "/x", nil)
+			r.Header.Set("Authorization", agent)
+			e.ServeHTTP(httptest.NewRecorder(), r)
+			want(t, "outcomes", h.reported(), expected)
+		})
+	}
 }

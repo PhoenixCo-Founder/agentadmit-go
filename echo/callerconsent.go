@@ -48,7 +48,11 @@ func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptio
 				auditRowID := ""
 				if info := agentadmit.TokenFromContext(r.Context()); info != nil {
 					c.Set(TokenInfoKey, info)
-					auditRowID = info.AuditRowID
+					// A person's call inside an agent's still finds the outer
+					// row here; it is not its own.
+					if agentadmit.CallerClassFromContext(r.Context()) == agentadmit.CallerClassExternalAgent {
+						auditRowID = info.AuditRowID
+					}
 				}
 				nextErr = nextAndReport(c, next, client, auditRowID, report)
 			})
