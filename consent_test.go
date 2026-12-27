@@ -188,6 +188,36 @@ func TestCheckConsent_Non200FailsClosed(t *testing.T) {
 	}
 }
 
+// TestVerify_ARedirectIsNoAnswer: the verdict inside a verify answer decides the
+// consent gate, and the agent's token goes nowhere else.
+func TestVerify_ARedirectIsNoAnswer(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				w.Header().Set("Location", "/elsewhere")
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte(`{"active":true,"user_id":"u","connection_id":"c","app_id":"a","scopes":["read:x"],"consent":{"granted":true}}`))
+		}))
+		client, err := New(Config{APIKey: "aa_test_dummy", APIURL: server.URL, VerifyURL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		called, next := nextRecorder()
+		rec := httptest.NewRecorder()
+		client.CallerConsentMiddleware(CallerConsentOptions{})(next).ServeHTTP(rec, agentReq())
+		server.Close()
+		if called.Load() || rec.Code < 400 {
+			t.Errorf("%d: the app ran: %v, status %d", status, called.Load(), rec.Code)
+		}
+		if calls != 1 {
+			t.Errorf("%d: %d requests", status, calls)
+		}
+	}
+}
+
 // TestCheckConsent_ATrailingSlashInTheAPIURL: the one request goes to the exact
 // path, so no redirect is needed.
 func TestCheckConsent_ATrailingSlashInTheAPIURL(t *testing.T) {

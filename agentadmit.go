@@ -242,7 +242,7 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("User-Agent", userAgent)
 
-		resp, err := c.http.Do(req)
+		resp, err := c.withoutRedirects().Do(req)
 		if err != nil {
 			return nil, newError(ErrCodeServiceUnavailable, "introspection request failed", err)
 		}
