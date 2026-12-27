@@ -73,7 +73,10 @@ type CallerConsentOptions struct {
 	// ScopeGroup is an optional finer-than-class consent group. Nil means the
 	// class-wide verdict. With a group, a permitted agent call also asks the
 	// Consent Ledger for that group (one more hosted call, counted like any
-	// consent check).
+	// consent check). On a confirm-each-time route, give the group to this
+	// gate and the scope to a scope gate behind it: the group is asked for
+	// after the verify call, which names the owner, so with both here a
+	// confirmation can be asked for, or spent, on a call the group refuses.
 	ScopeGroup *string
 
 	// GateHuman also gates the human_session class against a stored
