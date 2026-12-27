@@ -564,7 +564,7 @@ func applyTelemetry(body *verifyRequest, tel *VerifyTelemetry) {
 	// Confirm-each-time fields: trimmed, capped, omitted when empty.
 	body.ActionAttestationID = truncateRunes(strings.TrimSpace(tel.ActionAttestationID), maxActionAttestationChars)
 	body.RequestDigest = truncateRunes(strings.TrimSpace(tel.RequestDigest), maxRequestDigestChars)
-	body.ActionSummary = truncateRunes(strings.TrimSpace(tel.ActionSummary), maxActionSummaryChars)
+	body.ActionSummary = capSummary(tel.ActionSummary)
 	// Amount, currency and payee (1.17.0): exactly as given, checked by
 	// checkActionMoney before this runs.
 	if m := tel.ActionMoney; m != nil {
@@ -575,6 +575,26 @@ func applyTelemetry(body *verifyRequest, tel *VerifyTelemetry) {
 			body.ActionPayee = &payee
 		}
 	}
+}
+
+// capSummary returns the action summary as it is sent: trimmed, cut to the
+// hosted limit between characters, and trimmed again at the cut (1.17.0).
+// The hosted limit counts UTF-16 code units, so a character outside the
+// Basic Multilingual Plane (an emoji) counts as two. It reads no further
+// than the cut.
+func capSummary(s string) string {
+	s = strings.TrimSpace(s)
+	units := 0
+	for i, r := range s {
+		units++
+		if r > 0xFFFF {
+			units++
+		}
+		if units > maxActionSummaryChars {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return s
 }
 
 // truncateRunes returns s truncated to at most max runes.

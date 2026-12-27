@@ -359,7 +359,7 @@ func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredSco
 	if opts.ActionSummary != nil {
 		withCallbackInput(r, body, func(cr *http.Request, cb []byte) {
 			if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, cr, cb)); summary != "" {
-				tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
+				tel.ActionSummary = capSummary(summary)
 			}
 		})
 	}
