@@ -99,7 +99,11 @@ func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome O
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("User-Agent", userAgent)
-	resp, err := c.http.Do(req)
+	// A followed redirect would turn the POST into a GET and its page into a
+	// receipt.
+	direct := *c.http
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := direct.Do(req)
 	if err != nil {
 		return nil, newError(ErrCodeServiceUnavailable, "outcome report failed", err)
 	}

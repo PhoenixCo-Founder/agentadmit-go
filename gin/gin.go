@@ -108,16 +108,9 @@ func nextAndReport(c *gin.Context, client *agentadmit.Client, auditRowID string,
 	ctx := c.Request.Context()
 	report = report && gate.ClaimReport(ctx, client, auditRowID)
 	c.Next()
-	if report && ctx.Err() == nil && statusSettled(c) {
-		client.ReportOutcomeForStatus(auditRowID, c.Writer.Status())
+	if report {
+		reportWhenSent(ctx, c, client, auditRowID)
 	}
-}
-
-// statusSettled is false when the chain stopped or failed without an answer:
-// Gin then still shows its default 200, and a middleware in front may write
-// another status after this one returned.
-func statusSettled(c *gin.Context) bool {
-	return c.Writer.Written() || (!c.IsAborted() && len(c.Errors) == 0)
 }
 
 // GetActionConfirmation returns the confirm-each-time confirmation the hosted

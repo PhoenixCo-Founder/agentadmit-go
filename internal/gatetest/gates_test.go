@@ -76,6 +76,7 @@ func newHosted(t *testing.T) (*hosted, *aa.Client) {
 		case strings.HasSuffix(r.URL.Path, "/outcome"):
 			row := strings.Split(r.URL.Path, "/")
 			h.outcomes = append(h.outcomes, fmt.Sprint(row[len(row)-2], " ", body["outcome"], " ", body["status_class"]))
+			w.Header().Set("Location", "/elsewhere")
 			w.WriteHeader(h.outcome)
 			io.WriteString(w, "{}")
 		default:
@@ -531,17 +532,16 @@ func TestEchoReportsNoErrorOfACallerThatLeft(t *testing.T) {
 	}
 }
 
-func TestGinReportsOnlyASettledStatus(t *testing.T) {
+func TestGinReportsWhatWasSentForAChainThatStopped(t *testing.T) {
 	for name, tc := range map[string]struct {
 		handler gin.HandlerFunc
 		status  int
 		want    []string
 	}{
-		"aborted, answered in front":   {func(c *gin.Context) { c.Abort() }, 500, []string{}},
-		"failed, answered in front":    {func(c *gin.Context) { _ = c.Error(errors.New("db")) }, 500, []string{}},
+		"aborted, answered in front":   {func(c *gin.Context) { c.Abort() }, 500, []string{"row-1 unknown 5xx"}},
+		"failed, answered in front":    {func(c *gin.Context) { _ = c.Error(errors.New("db")) }, 500, []string{"row-1 unknown 5xx"}},
 		"refused by the handler":       {func(c *gin.Context) { c.AbortWithStatusJSON(409, gin.H{}) }, 409, []string{"row-1 failed 4xx"}},
 		"answered, with an error kept": {func(c *gin.Context) { c.JSON(201, gin.H{}); _ = c.Error(errors.New("mail")) }, 201, []string{"row-1 executed 2xx"}},
-		"a status without a body":      {func(c *gin.Context) { c.Status(204) }, 204, []string{"row-1 executed 2xx"}},
 	} {
 		for _, consent := range []bool{true, false} {
 			t.Run(fmt.Sprint(name, " ", consent), func(t *testing.T) {
@@ -574,24 +574,109 @@ func TestGinReportsOnlyASettledStatus(t *testing.T) {
 func TestAnInnerConsentGateSpeaksForItself(t *testing.T) {
 	h, c := newHosted(t)
 	inner := c.CallerConsentMiddleware(*consentGate(quiet).consent)(c.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)(
-		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })))
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "{}") })))
 	e := gin.New()
-	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), gin.WrapH(inner))
-	r := httptest.NewRequest("POST", "/x", nil)
-	r.Header.Set("Authorization", agent)
-	e.ServeHTTP(httptest.NewRecorder(), r)
-	got := h.reported()
-	sort.Strings(got)
-	want(t, "outcomes", got, []string{"row-1 executed 2xx", "row-2 executed 2xx"})
+	become := func(c *gin.Context) { c.Request.Header.Set("Authorization", agent) }
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), become, gin.WrapH(inner))
+	for _, tc := range []struct {
+		outer string
+		want  []string
+	}{{agent, []string{"row-1 executed 2xx", "row-2 executed 2xx"}}, {"Bearer session", []string{"row-1 executed 2xx"}}} {
+		h.verifies, h.outcomes = nil, nil
+		r := httptest.NewRequest("POST", "/x", nil)
+		r.Header.Set("Authorization", tc.outer)
+		e.ServeHTTP(httptest.NewRecorder(), r)
+		got := h.reported()
+		sort.Strings(got)
+		want(t, tc.outer, got, tc.want)
+	}
 }
 
 func TestARedirectIsNoReceiptForAReport(t *testing.T) {
 	h, c := newHosted(t)
-	h.outcome = 304
+	h.outcome = 302 // to a page that answers 200
 	c.ReportOutcomeForStatus("row-1", 200)
 	want(t, "sent", h.reported(), []string{"row-1 executed 2xx"})
-	if got := h.logged(); !strings.Contains(got, "304") {
+	verifies, _ := h.counts()
+	want(t, "followed", verifies, 0)
+	if got := h.logged(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "302") {
 		t.Errorf("log: %q", got)
+	}
+	if _, err := c.ReportOutcome(context.Background(), "row-1", aa.OutcomeExecuted, nil); err == nil {
+		t.Error("a redirect was taken for a receipt")
+	}
+}
+
+// frontServers are a Gin and an Echo app with a middleware in front of the gate
+// that runs after it, on a real server.
+var frontServers = map[string]func(c *aa.Client, g gateSpec, after func(status int, write func(int))) http.Handler{
+	"gin": func(c *aa.Client, g gateSpec, after func(int, func(int))) http.Handler {
+		mw := aggin.MiddlewareWithOptions(c, g.opts, g.scopes...)
+		if g.consent != nil {
+			mw = aggin.CallerConsent(c, *g.consent)
+		}
+		e := gin.New()
+		e.Use(func(gc *gin.Context) {
+			gc.Next()
+			after(gc.Writer.Status(), func(s int) { gc.JSON(s, gin.H{}) })
+		})
+		e.POST("/x", mw, func(gc *gin.Context) { gc.Status(204) })
+		return e
+	},
+	"echo": func(c *aa.Client, g gateSpec, after func(int, func(int))) http.Handler {
+		mw := agecho.MiddlewareWithOptions(c, g.opts, g.scopes...)
+		if g.consent != nil {
+			mw = agecho.CallerConsent(c, *g.consent)
+		}
+		e := echo.New()
+		e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(ec echo.Context) error {
+				err := next(ec)
+				after(ec.Response().Status, func(s int) { _ = ec.JSON(s, map[string]any{}) })
+				return err
+			}
+		})
+		e.POST("/x", func(echo.Context) error { return nil }, mw)
+		return e
+	},
+}
+
+func TestAStatusLeftOpenIsReportedWhenItIsSent(t *testing.T) {
+	for name, front := range frontServers {
+		for _, g := range []gateSpec{consentGate(), scopeGate(scope)} {
+			for _, failed := range []bool{true, false} {
+				t.Run(fmt.Sprint(name, " consent ", g.consent != nil, " failed commit ", failed), func(t *testing.T) {
+					h, c := newHosted(t)
+					server := httptest.NewServer(front(c, g, func(_ int, write func(int)) {
+						want(t, "too early", h.reported(), []string{})
+						if failed {
+							write(500)
+						}
+					}))
+					r, _ := http.NewRequest("POST", server.URL+"/x", nil)
+					r.Header.Set("Authorization", agent)
+					res, err := http.DefaultClient.Do(r)
+					want(t, "error", err, nil)
+					res.Body.Close()
+					server.Close()
+					expected := []string{"row-1 unknown 5xx"}
+					switch {
+					case failed:
+						want(t, "status", res.StatusCode, 500)
+					case name == "gin": // Gin sends the status the handler only set
+						want(t, "status", res.StatusCode, 204)
+						expected = []string{"row-1 executed 2xx"}
+						for i := 0; i < 200 && len(h.reported()) == 0; i++ {
+							time.Sleep(10 * time.Millisecond)
+						}
+					default: // nobody answered through Echo
+						want(t, "status", res.StatusCode, 200)
+						expected = []string{}
+					}
+					want(t, "outcomes", h.reported(), expected)
+				})
+			}
+		}
 	}
 }
 
@@ -628,4 +713,68 @@ func TestAnotherCallBehindAReportingGateIsReportedToo(t *testing.T) {
 		sort.Strings(got)
 		want(t, "outcomes", got, []string{"row-1 executed 2xx", "row-2 executed 2xx"})
 	})
+}
+
+func TestGinEveryWayAMiddlewareInFrontCanAnswer(t *testing.T) {
+	status := func(c *gin.Context) { c.Status(204) }
+	stopped := func(c *gin.Context) { c.Abort() }
+	broken := func(c *gin.Context) { _ = c.Error(errors.New("db")) }
+	nothing := func(*gin.Context) {}
+	ended := []string{"row-1 unknown 5xx"}
+	for name, tc := range map[string]struct {
+		handler, front gin.HandlerFunc
+		want           []string
+	}{
+		"a status only":      {status, func(c *gin.Context) { c.Status(500) }, ended},
+		"a header":           {stopped, func(c *gin.Context) { c.AbortWithStatus(500) }, ended},
+		"a flush":            {stopped, func(c *gin.Context) { c.Status(500); c.Writer.Flush() }, ended},
+		"a string":           {stopped, func(c *gin.Context) { c.Status(500); c.Writer.WriteString("x") }, ended},
+		"bytes":              {stopped, func(c *gin.Context) { c.Status(500); c.Writer.Write([]byte("x")) }, ended},
+		"stopped, no answer": {stopped, nothing, []string{}},
+		"failed, no answer":  {broken, nothing, []string{}},
+		"a hijack": {status, func(c *gin.Context) {
+			if conn, _, err := c.Writer.Hijack(); err == nil {
+				conn.Close()
+			}
+		}, []string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, c := newHosted(t)
+			e := gin.New()
+			e.Use(func(c *gin.Context) { c.Next(); tc.front(c) })
+			e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), tc.handler)
+			done := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Ended here, before the test goes on, as net/http does after it.
+				ctx, end := context.WithCancel(r.Context())
+				defer close(done)
+				defer end()
+				e.ServeHTTP(w, r.WithContext(ctx))
+			}))
+			defer server.Close()
+			r, _ := http.NewRequest("POST", server.URL+"/x", nil)
+			r.Header.Set("Authorization", agent)
+			if res, err := http.DefaultClient.Do(r); err == nil {
+				res.Body.Close()
+			}
+			<-done
+			for i := 0; i < 200 && len(tc.want) > 0 && len(h.reported()) == 0; i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(20 * time.Millisecond) // a report nobody should send has had its time
+			want(t, "outcomes", h.reported(), tc.want)
+		})
+	}
+}
+
+func TestGinReportsNothingWrittenAfterTheCallerLeft(t *testing.T) {
+	h, c := newHosted(t)
+	ctx, leave := context.WithCancel(context.Background())
+	e := gin.New()
+	e.Use(func(c *gin.Context) { c.Next(); leave(); c.JSON(500, gin.H{}) })
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) { c.Abort() })
+	r := httptest.NewRequest("POST", "/x", nil).WithContext(ctx)
+	r.Header.Set("Authorization", agent)
+	e.ServeHTTP(httptest.NewRecorder(), r)
+	want(t, "outcomes", h.reported(), []string{})
 }

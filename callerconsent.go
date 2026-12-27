@@ -165,12 +165,15 @@ func (c *Client) CallerConsentMiddleware(opts CallerConsentOptions) func(http.Ha
 						CallerClassHumanSession, CallerClassInAppAI)
 				})
 			}
-			ctx := context.WithValue(r.Context(), callerClassContextKey{}, callerClass)
+			// The adapter's word is about this gate only, not one further in.
+			adapterReports := gate.AdapterReports(r.Context())
+			ctx := gate.WithAdapterReports(r.Context(), false)
+			ctx = context.WithValue(ctx, callerClassContextKey{}, callerClass)
 			r = r.WithContext(ctx)
 
 			switch callerClass {
 			case CallerClassExternalAgent:
-				c.serveExternalAgent(w, r, next, opts)
+				c.serveExternalAgent(w, r, next, opts, adapterReports)
 			case CallerClassInAppAI:
 				c.serveLedgerGated(w, r, next, opts, CallerClassInAppAI,
 					`{"error":"consent_not_granted","caller_class":"in_app_ai","message":"The data owner has not enabled in-app AI analysis."}`)
@@ -199,7 +202,7 @@ func (c *Client) CallerConsentMiddleware(opts CallerConsentOptions) func(http.Ha
 // Ledger for the token's owner, and an erroring ledger or unresolvable owner
 // fails closed (503 consent_unavailable). Access requires a resolved verdict
 // whose Granted is exactly true.
-func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next http.Handler, opts CallerConsentOptions) {
+func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next http.Handler, opts CallerConsentOptions, adapterReports bool) {
 	// Declare the exact exercised scope in the same hosted round trip. The
 	// consent-first flag guarantees a denied caller class cannot learn scope
 	// state before this middleware returns its consent 403.
@@ -268,11 +271,10 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	}
 	call.Key, call.AnyScopeKey = callKeys(body)
 	defer call.End()
-	if opts.ReportOutcome || gate.AdapterReports(r.Context()) {
+	if opts.ReportOutcome || adapterReports {
 		call.Claim()
 	}
-	// The adapter's word is about this gate only, not one further in.
-	ctx := gate.WithCall(contextWithToken(gate.WithAdapterReports(r.Context(), false), info), call)
+	ctx := gate.WithCall(contextWithToken(r.Context(), info), call)
 	c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, opts.ReportOutcome)
 }
 

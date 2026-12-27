@@ -105,8 +105,10 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 }
 
 // nextAndReport runs the handler and, when asked to, reports the call once by
-// the status sent. An error the handler returns becomes a response only after
-// every middleware returned: that status is read when Echo sends it.
+// the status sent. A returned error becomes a response only after every
+// middleware returned, and a middleware in front may answer for a handler that
+// did not: such a status is read when Echo sends it. When nobody writes an
+// answer through Echo, nothing is reported.
 func nextAndReport(c echo.Context, next echo.HandlerFunc, client *agentadmit.Client, auditRowID string, report bool) error {
 	ctx := c.Request().Context()
 	err := next(c)
@@ -114,7 +116,7 @@ func nextAndReport(c echo.Context, next echo.HandlerFunc, client *agentadmit.Cli
 		return err
 	}
 	res := c.Response()
-	if err == nil || res.Committed {
+	if res.Committed {
 		client.ReportOutcomeForStatus(auditRowID, res.Status)
 		return err
 	}
