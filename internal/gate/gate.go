@@ -15,17 +15,22 @@ type Call struct {
 	// Key is everything the verify call declared; AnyScopeKey is the same
 	// without the scope, for a gate that only asks who is calling.
 	Key, AnyScopeKey string
-	// AuditRowID is the call's row; Reports says the consent gate reports it.
+	// AuditRowID is the call's row.
 	AuditRowID string
-	Reports    bool
 	// Info returns a fresh copy of the verified token information.
 	Info func() any
 
-	ended atomic.Bool
+	claimed, ended atomic.Bool
 }
+
+// Claim says once that the asking gate reports this call.
+func (c *Call) Claim() bool { return c.claimed.CompareAndSwap(false, true) }
 
 // End stops the call from answering, for good.
 func (c *Call) End() { c.ended.Store(true) }
+
+// Background runs an outcome report; a test replaces it to wait for the end.
+var Background = func(report func()) { go report() }
 
 type callKey struct{}
 type reuseKey struct{}
@@ -51,10 +56,12 @@ func Reusable(ctx context.Context) *Call {
 	return live(ctx)
 }
 
-// ReportedElsewhere tells whether the consent gate in front reports this row.
-func ReportedElsewhere(ctx context.Context, auditRowID string) bool {
+// ClaimReport tells a gate that wants to report owner's row whether it is the
+// one to do it: a row shared through the consent gate has one reporter, the
+// first gate that asked for it.
+func ClaimReport(ctx context.Context, owner any, auditRowID string) bool {
 	call := live(ctx)
-	return call != nil && call.Reports && call.AuditRowID == auditRowID
+	return call == nil || call.Owner != owner || call.AuditRowID != auditRowID || call.Claim()
 }
 
 func live(ctx context.Context) *Call {

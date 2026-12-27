@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/http"
 	"strings"
+
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 )
 
 type OutcomeReport struct {
@@ -53,11 +55,11 @@ func (c *Client) ReportOutcomeForStatus(auditRowID string, statusCode int) {
 	if auditRowID == "" || statusClass == nil || outcome == nil {
 		return
 	}
-	go func() {
+	gate.Background(func() {
 		if _, err := c.ReportOutcome(context.Background(), auditRowID, *outcome, statusClass); err != nil {
 			c.logf("agentadmit: outcome report for audit row %s failed: %v", auditRowID, err)
 		}
-	}()
+	})
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -104,7 +106,7 @@ func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome O
 	defer resp.Body.Close()
 	var out OutcomeReport
 	_ = json.NewDecoder(resp.Body).Decode(&out)
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, newError(ErrCodeServiceUnavailable, fmt.Sprintf("outcome report returned %d", resp.StatusCode), nil)
 	}
 	return &out, nil

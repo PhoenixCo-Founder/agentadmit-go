@@ -106,11 +106,18 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 // once by the status sent, a later handler's or gate's refusal included.
 func nextAndReport(c *gin.Context, client *agentadmit.Client, auditRowID string, report bool) {
 	ctx := c.Request.Context()
-	report = report && !gate.ReportedElsewhere(ctx, auditRowID)
+	report = report && gate.ClaimReport(ctx, client, auditRowID)
 	c.Next()
-	if report && ctx.Err() == nil {
+	if report && ctx.Err() == nil && statusSettled(c) {
 		client.ReportOutcomeForStatus(auditRowID, c.Writer.Status())
 	}
+}
+
+// statusSettled is false when the chain stopped or failed without an answer:
+// Gin then still shows its default 200, and a middleware in front may write
+// another status after this one returned.
+func statusSettled(c *gin.Context) bool {
+	return c.Writer.Written() || (!c.IsAborted() && len(c.Errors) == 0)
 }
 
 // GetActionConfirmation returns the confirm-each-time confirmation the hosted

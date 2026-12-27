@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
@@ -48,6 +49,9 @@ type Client struct {
 	http       *http.Client
 	maxRetries int
 	errorLog   *log.Logger
+
+	// unnamedClass: ClassifyNonAgent's unknown answer is logged once.
+	unnamedClass sync.Once
 
 	// sleep waits for d or until ctx is cancelled. Overridable in tests so
 	// retry behavior can be asserted without real waits.
@@ -794,6 +798,11 @@ func (c *Client) reusedCall(ctx context.Context, body verifyRequest) *TokenInfo 
 	if call == nil || call.Owner != any(c) {
 		return nil
 	}
+	// A gate for several scopes declares none as used, like a gate that only
+	// asks who is calling; it is not the same question.
+	if len(body.Scopes) > 1 {
+		return nil
+	}
 	key, _ := callKeys(body)
 	whoOnly := body.ScopeUsed == "" && len(body.Scopes) == 0
 	if key == "" || (key != call.Key && !(whoOnly && key == call.AnyScopeKey)) {
@@ -821,7 +830,10 @@ func (t *TokenInfo) clone() *TokenInfo {
 		out.Presence.UV = clonePtr(t.Presence.UV)
 	}
 	out.ActionConfirmation = clonePtr(t.ActionConfirmation)
-	out.ConsumedReceipt = clonePtr(t.ConsumedReceipt)
+	if out.ConsumedReceipt = clonePtr(t.ConsumedReceipt); out.ConsumedReceipt != nil {
+		out.ConsumedReceipt.ChainSeq = clonePtr(t.ConsumedReceipt.ChainSeq)
+		out.ConsumedReceipt.RowHash = clonePtr(t.ConsumedReceipt.RowHash)
+	}
 	if out.DesignatedAgent = clonePtr(t.DesignatedAgent); out.DesignatedAgent != nil {
 		out.DesignatedAgent.Model = clonePtr(t.DesignatedAgent.Model)
 	}

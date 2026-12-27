@@ -66,7 +66,7 @@ func MiddlewareWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOptio
 			}
 
 			c.Set(TokenInfoKey, info)
-			report := opts.ReportOutcome && !gate.ReportedElsewhere(c.Request().Context(), info.AuditRowID)
+			report := opts.ReportOutcome && gate.ClaimReport(c.Request().Context(), client, info.AuditRowID)
 			return nextAndReport(c, next, client, info.AuditRowID, report)
 		}
 	}
@@ -98,7 +98,7 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 			}
 
 			c.Set(TokenInfoKey, info)
-			report := opts.ReportOutcome && !gate.ReportedElsewhere(c.Request().Context(), info.AuditRowID)
+			report := opts.ReportOutcome && gate.ClaimReport(c.Request().Context(), client, info.AuditRowID)
 			return nextAndReport(c, next, client, info.AuditRowID, report)
 		}
 	}
@@ -114,11 +114,15 @@ func nextAndReport(c echo.Context, next echo.HandlerFunc, client *agentadmit.Cli
 		return err
 	}
 	res := c.Response()
-	if err == nil {
+	if err == nil || res.Committed {
 		client.ReportOutcomeForStatus(auditRowID, res.Status)
-	} else if !res.Committed {
-		res.Before(func() { client.ReportOutcomeForStatus(auditRowID, res.Status) })
+		return err
 	}
+	res.Before(func() {
+		if ctx.Err() == nil {
+			client.ReportOutcomeForStatus(auditRowID, res.Status)
+		}
+	})
 	return err
 }
 

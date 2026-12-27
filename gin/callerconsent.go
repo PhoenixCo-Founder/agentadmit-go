@@ -48,7 +48,7 @@ func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptio
 				c.Set(TokenInfoKey, info)
 				auditRowID := info.AuditRowID
 				c.Next()
-				if report && r.Context().Err() == nil {
+				if report && r.Context().Err() == nil && statusSettled(c) {
 					client.ReportOutcomeForStatus(auditRowID, c.Writer.Status())
 				}
 				return

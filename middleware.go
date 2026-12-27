@@ -80,7 +80,7 @@ func (c *Client) MiddlewareWithOptions(opts ScopeOptions, requiredScopes ...stri
 
 			// Attach TokenInfo to context for downstream handlers.
 			ctx := contextWithToken(r.Context(), info)
-			report := opts.ReportOutcome && !gate.ReportedElsewhere(ctx, info.AuditRowID)
+			report := opts.ReportOutcome && gate.ClaimReport(ctx, c, info.AuditRowID)
 			c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, report)
 		})
 	}
@@ -116,7 +116,7 @@ func (c *Client) RequireAgentMiddlewareWithOptions(opts ScopeOptions, requiredSc
 			}
 
 			ctx := contextWithToken(r.Context(), info)
-			report := opts.ReportOutcome && !gate.ReportedElsewhere(ctx, info.AuditRowID)
+			report := opts.ReportOutcome && gate.ClaimReport(ctx, c, info.AuditRowID)
 			c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, report)
 		})
 	}

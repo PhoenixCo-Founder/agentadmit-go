@@ -12,7 +12,9 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -21,11 +23,23 @@ import (
 	aa "github.com/PhoenixCo-Founder/agentadmit-go"
 	agecho "github.com/PhoenixCo-Founder/agentadmit-go/echo"
 	aggin "github.com/PhoenixCo-Founder/agentadmit-go/gin"
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 	"github.com/gin-gonic/gin"
 	"github.com/labstack/echo/v4"
 )
 
 const scope = "write:x"
+
+// reports counts the outcome reports still on their way.
+var reports sync.WaitGroup
+
+func TestMain(m *testing.M) {
+	gate.Background = func(report func()) {
+		reports.Add(1)
+		go func() { defer reports.Done(); report() }()
+	}
+	os.Exit(m.Run())
+}
 
 type hosted struct {
 	sync.Mutex
@@ -35,6 +49,7 @@ type hosted struct {
 	verifies []map[string]any
 	checks   []map[string]any
 	outcomes []string
+	refuse   int // the verify call the service refuses, by number
 	log      bytes.Buffer
 }
 
@@ -65,6 +80,10 @@ func newHosted(t *testing.T) (*hosted, *aa.Client) {
 			io.WriteString(w, "{}")
 		default:
 			h.verifies = append(h.verifies, body)
+			if h.refuse == len(h.verifies) {
+				io.WriteString(w, `{"active":true,"error":"insufficient_scope"}`)
+				return
+			}
 			consent := ""
 			if h.consent != "" {
 				consent = `,"consent":` + h.consent
@@ -89,18 +108,7 @@ func (h *hosted) counts() (int, int) {
 
 // reported waits for the background reports and returns them.
 func (h *hosted) reported() []string {
-	last, still := -1, 0
-	for still < 3 {
-		time.Sleep(10 * time.Millisecond)
-		h.Lock()
-		n := len(h.outcomes)
-		h.Unlock()
-		if n == last {
-			still++
-		} else {
-			last, still = n, 0
-		}
-	}
+	reports.Wait()
 	h.Lock()
 	defer h.Unlock()
 	return append([]string{}, h.outcomes...)
@@ -232,6 +240,7 @@ func TestReportsTheStatusSentOnce(t *testing.T) {
 		for name, gates := range map[string][]gateSpec{
 			"consent": {consentGate()}, "scope": {scopeGate(scope)}, "both": {consentGate(), scopeGate(scope)},
 			"scope only reports": {consentGate(quiet), scopeGate(scope)},
+			"two scope gates":    {consentGate(quiet), scopeGate(), scopeGate(scope)},
 			"agent only":         {consentGate(), {scopes: []string{scope}, agentOnly: true, opts: aa.ScopeOptions{ReportOutcome: true}}},
 			"who is calling":     {consentGate(), scopeGate()},
 		} {
@@ -268,13 +277,13 @@ func TestNothingIsReported(t *testing.T) {
 }
 
 func TestACallerThatLeftIsNotReported(t *testing.T) {
-	for _, gate := range []gateSpec{consentGate(), scopeGate(scope)} {
+	for _, g := range []gateSpec{consentGate(), scopeGate(scope)} {
 		for _, k := range kits {
 			h, c := newHosted(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			r := httptest.NewRequest("POST", "/x", nil).WithContext(ctx)
 			r.Header.Set("Authorization", agent)
-			k.serve(c, []gateSpec{gate}, func(v view) error { cancel(); v.write(200); return nil }, httptest.NewRecorder(), r)
+			k.serve(c, []gateSpec{g}, func(v view) error { cancel(); v.write(200); return nil }, httptest.NewRecorder(), r)
 			want(t, k.name, h.reported(), []string{})
 		}
 	}
@@ -294,8 +303,8 @@ func TestAFailedReportIsOneLogLine(t *testing.T) {
 
 func TestWithoutAnErrorLogTheStandardLoggerIsUsed(t *testing.T) {
 	h := &hosted{}
+	defer log.SetOutput(log.Writer())
 	log.SetOutput(h)
-	defer log.SetOutput(io.Discard)
 	c, err := aa.New(aa.Config{APIKey: "aa_test_dummy", APIURL: "http://127.0.0.1:1"})
 	if err != nil {
 		t.Fatal(err)
@@ -303,9 +312,7 @@ func TestWithoutAnErrorLogTheStandardLoggerIsUsed(t *testing.T) {
 	c.ReportOutcomeForStatus("row-9", 200)
 	c.ReportOutcomeForStatus("", 200)
 	c.ReportOutcomeForStatus("row-8", 0)
-	for i := 0; i < 100 && h.logged() == ""; i++ {
-		time.Sleep(10 * time.Millisecond)
-	}
+	reports.Wait()
 	if got := h.logged(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "row-9") {
 		t.Errorf("log: %q", got)
 	}
@@ -358,11 +365,12 @@ func TestAnotherClientVerifiesItself(t *testing.T) {
 	second, c2 := newHosted(t)
 	r := httptest.NewRequest("POST", "/x", nil)
 	r.Header.Set("Authorization", agent)
-	c1.CallerConsentMiddleware(*consentGate(quiet).consent)(c2.Middleware(scope)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))).
+	c1.CallerConsentMiddleware(*consentGate().consent)(c2.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))).
 		ServeHTTP(httptest.NewRecorder(), r)
 	a, _ := first.counts()
 	b, _ := second.counts()
 	want(t, "verifies", []int{a, b}, []int{1, 1})
+	want(t, "outcomes", [][]string{first.reported(), second.reported()}, [][]string{{"row-1 executed 2xx"}, {"row-1 executed 2xx"}})
 }
 
 func TestAChangedTokenIsVerifiedByEveryGate(t *testing.T) {
@@ -393,11 +401,11 @@ func TestAnEditedTokenInfoDoesNotSteerTheNextGate(t *testing.T) {
 			next.ServeHTTP(w, r)
 		})
 	}
-	gate := c.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)
+	inner := c.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)
 	end := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 	r := httptest.NewRequest("POST", "/x", nil)
 	r.Header.Set("Authorization", agent)
-	c.CallerConsentMiddleware(*consentGate().consent)(edit(gate(edit(gate(edit(end)))))).ServeHTTP(httptest.NewRecorder(), r)
+	c.CallerConsentMiddleware(*consentGate().consent)(edit(inner(edit(inner(edit(end)))))).ServeHTTP(httptest.NewRecorder(), r)
 	same := "row-1[write:x delete:x] true"
 	want(t, "seen", seen, []string{same, same, same})
 	want(t, "outcomes", h.reported(), []string{"row-1 executed 2xx"})
@@ -450,13 +458,13 @@ func TestTheRecorderKeepsTheWriterWhole(t *testing.T) {
 	serve := func(fn http.HandlerFunc) []string {
 		h, c := newHosted(t)
 		server := httptest.NewServer(c.CallerConsentMiddleware(*consentGate().consent)(fn))
-		defer server.Close()
 		r, _ := http.NewRequest("POST", server.URL+"/x", nil)
 		r.Header.Set("Authorization", agent)
 		if res, err := http.DefaultClient.Do(r); err == nil {
 			io.Copy(io.Discard, res.Body)
 			res.Body.Close()
 		}
+		server.Close() // waits for the handler, so its report has started
 		return h.reported()
 	}
 	executed := []string{"row-1 executed 2xx"}
@@ -483,4 +491,141 @@ func TestTheRecorderKeepsTheWriterWhole(t *testing.T) {
 		conn.Close()
 	}), []string{})
 	want(t, "panic", serve(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }), []string{})
+}
+
+// A consent gate that names no scope declares none either; that is not the
+// question a gate for two scopes asks.
+func TestAGateForTwoScopesAlwaysAsks(t *testing.T) {
+	each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
+		h.refuse = 2
+		plain := consentGate(quiet, func(o *aa.CallerConsentOptions) { o.RequiredScope = "" })
+		want(t, "status", serve(answer(200), agent, plain, scopeGate(scope, "delete:x")), 403)
+		want(t, "outcomes", h.reported(), []string{})
+	})
+}
+
+func TestAWriteFollowedByAnErrorIsReportedByTheStatusSent(t *testing.T) {
+	for _, gates := range [][]gateSpec{{consentGate()}, {scopeGate(scope)}, {consentGate(), scopeGate(scope)}} {
+		each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
+			want(t, "status", serve(func(v view) error { v.write(409); return errors.New("late") }, agent, gates...), 409)
+			want(t, "outcomes", h.reported(), []string{"row-1 failed 4xx"})
+		})
+	}
+}
+
+func TestEchoReportsNoErrorOfACallerThatLeft(t *testing.T) {
+	for _, g := range []gateSpec{consentGate(), scopeGate(scope)} {
+		h, c := newHosted(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		e := echo.New()
+		e.HTTPErrorHandler = func(err error, ec echo.Context) { cancel(); e.DefaultHTTPErrorHandler(err, ec) }
+		mw := agecho.MiddlewareWithOptions(c, g.opts, g.scopes...)
+		if g.consent != nil {
+			mw = agecho.CallerConsent(c, *g.consent)
+		}
+		e.POST("/x", func(echo.Context) error { return errors.New("late") }, mw)
+		r := httptest.NewRequest("POST", "/x", nil).WithContext(ctx)
+		r.Header.Set("Authorization", agent)
+		e.ServeHTTP(httptest.NewRecorder(), r)
+		want(t, "outcomes", h.reported(), []string{})
+	}
+}
+
+func TestGinReportsOnlyASettledStatus(t *testing.T) {
+	for name, tc := range map[string]struct {
+		handler gin.HandlerFunc
+		status  int
+		want    []string
+	}{
+		"aborted, answered in front":   {func(c *gin.Context) { c.Abort() }, 500, []string{}},
+		"failed, answered in front":    {func(c *gin.Context) { _ = c.Error(errors.New("db")) }, 500, []string{}},
+		"refused by the handler":       {func(c *gin.Context) { c.AbortWithStatusJSON(409, gin.H{}) }, 409, []string{"row-1 failed 4xx"}},
+		"answered, with an error kept": {func(c *gin.Context) { c.JSON(201, gin.H{}); _ = c.Error(errors.New("mail")) }, 201, []string{"row-1 executed 2xx"}},
+		"a status without a body":      {func(c *gin.Context) { c.Status(204) }, 204, []string{"row-1 executed 2xx"}},
+	} {
+		for _, consent := range []bool{true, false} {
+			t.Run(fmt.Sprint(name, " ", consent), func(t *testing.T) {
+				h, c := newHosted(t)
+				mw := aggin.MiddlewareWithOptions(c, aa.ScopeOptions{ReportOutcome: true}, scope)
+				if consent {
+					mw = aggin.CallerConsent(c, *consentGate().consent)
+				}
+				e := gin.New()
+				e.Use(func(c *gin.Context) {
+					c.Next()
+					if !c.Writer.Written() && (c.IsAborted() || len(c.Errors) > 0) {
+						c.JSON(500, gin.H{})
+					}
+				})
+				e.POST("/x", mw, tc.handler)
+				r := httptest.NewRequest("POST", "/x", nil)
+				r.Header.Set("Authorization", agent)
+				w := httptest.NewRecorder()
+				e.ServeHTTP(w, r)
+				want(t, "status", w.Code, tc.status)
+				want(t, "outcomes", h.reported(), tc.want)
+			})
+		}
+	}
+}
+
+// Gin's consent gate reports its own call; a net/http gate further in, with a
+// call of its own, is not taken for it.
+func TestAnInnerConsentGateSpeaksForItself(t *testing.T) {
+	h, c := newHosted(t)
+	inner := c.CallerConsentMiddleware(*consentGate(quiet).consent)(c.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })))
+	e := gin.New()
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), gin.WrapH(inner))
+	r := httptest.NewRequest("POST", "/x", nil)
+	r.Header.Set("Authorization", agent)
+	e.ServeHTTP(httptest.NewRecorder(), r)
+	got := h.reported()
+	sort.Strings(got)
+	want(t, "outcomes", got, []string{"row-1 executed 2xx", "row-2 executed 2xx"})
+}
+
+func TestARedirectIsNoReceiptForAReport(t *testing.T) {
+	h, c := newHosted(t)
+	h.outcome = 304
+	c.ReportOutcomeForStatus("row-1", 200)
+	want(t, "sent", h.reported(), []string{"row-1 executed 2xx"})
+	if got := h.logged(); !strings.Contains(got, "304") {
+		t.Errorf("log: %q", got)
+	}
+}
+
+func TestAnUnknownClassIsAPersonAndLoggedOnce(t *testing.T) {
+	each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
+		as := func(class string) gateSpec {
+			return consentGate(func(o *aa.CallerConsentOptions) {
+				o.ClassifyNonAgent = func(*http.Request) string { return class }
+				o.ResolveDataOwnerID = func(*http.Request) string { return "u1" }
+			})
+		}
+		class := ""
+		see := func(v view) error { class = aa.CallerClassFromContext(v.ctx); v.write(200); return nil }
+		for _, known := range []string{aa.CallerClassHumanSession, aa.CallerClassInAppAI} {
+			serve(see, "Bearer session", as(known))
+			want(t, "class", class, known)
+		}
+		serve(see, "Bearer session")
+		want(t, "log", h.logged(), "")
+		for _, unknown := range []string{"robot", ""} {
+			want(t, "status", serve(see, "Bearer session", as(unknown)), 200)
+			want(t, "class", class, aa.CallerClassHumanSession)
+		}
+		if got := h.logged(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "ClassifyNonAgent") || strings.Contains(got, "robot") {
+			t.Errorf("log: %q", got)
+		}
+	})
+}
+
+func TestAnotherCallBehindAReportingGateIsReportedToo(t *testing.T) {
+	each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
+		serve(answer(200), agent, consentGate(), scopeGate("delete:x"))
+		got := h.reported()
+		sort.Strings(got)
+		want(t, "outcomes", got, []string{"row-1 executed 2xx", "row-2 executed 2xx"})
+	})
 }

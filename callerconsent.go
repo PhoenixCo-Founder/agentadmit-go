@@ -115,13 +115,25 @@ func ConsentVerdictFromContext(ctx context.Context) *ConsentVerdict {
 // is resolved by opts.ClassifyNonAgent (default: human_session). The class is
 // derived, never self-selected by the caller.
 func ClassifyCaller(r *http.Request, opts CallerConsentOptions) string {
+	class, _ := classifyCaller(r, opts)
+	return class
+}
+
+// classifyCaller also tells whether ClassifyNonAgent named one of its classes.
+func classifyCaller(r *http.Request, opts CallerConsentOptions) (class string, named bool) {
 	if strings.HasPrefix(bearerToken(r), accessTokenPrefix) {
-		return CallerClassExternalAgent
+		return CallerClassExternalAgent, true
 	}
-	if opts.ClassifyNonAgent != nil && opts.ClassifyNonAgent(r) == CallerClassInAppAI {
-		return CallerClassInAppAI
+	if opts.ClassifyNonAgent == nil {
+		return CallerClassHumanSession, true
 	}
-	return CallerClassHumanSession
+	switch opts.ClassifyNonAgent(r) {
+	case CallerClassInAppAI:
+		return CallerClassInAppAI, true
+	case CallerClassHumanSession:
+		return CallerClassHumanSession, true
+	}
+	return CallerClassHumanSession, false
 }
 
 // CallerConsentMiddleware returns a net/http middleware enforcing
@@ -144,7 +156,15 @@ func ClassifyCaller(r *http.Request, opts CallerConsentOptions) string {
 func (c *Client) CallerConsentMiddleware(opts CallerConsentOptions) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			callerClass := ClassifyCaller(r, opts)
+			callerClass, named := classifyCaller(r, opts)
+			if !named {
+				// Once per client; the value may come from a credential, so it
+				// is not printed.
+				c.unnamedClass.Do(func() {
+					c.logf("agentadmit: ClassifyNonAgent returned neither %q nor %q; such callers are treated as human sessions",
+						CallerClassHumanSession, CallerClassInAppAI)
+				})
+			}
 			ctx := context.WithValue(r.Context(), callerClassContextKey{}, callerClass)
 			r = r.WithContext(ctx)
 
@@ -244,12 +264,15 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	call := &gate.Call{
 		Owner:      c,
 		AuditRowID: info.AuditRowID,
-		Reports:    opts.ReportOutcome || gate.AdapterReports(r.Context()),
 		Info:       func() any { return kept.clone() },
 	}
 	call.Key, call.AnyScopeKey = callKeys(body)
 	defer call.End()
-	ctx := gate.WithCall(contextWithToken(r.Context(), info), call)
+	if opts.ReportOutcome || gate.AdapterReports(r.Context()) {
+		call.Claim()
+	}
+	// The adapter's word is about this gate only, not one further in.
+	ctx := gate.WithCall(contextWithToken(gate.WithAdapterReports(r.Context(), false), info), call)
 	c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, opts.ReportOutcome)
 }
 
