@@ -70,6 +70,9 @@ func (c *Client) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
+// ReportOutcome appends what the app observed to the audit row of a verified
+// call. An error after a 2xx answer means the receipt could not be read; the
+// report may have been stored.
 func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome Outcome, statusClass *StatusClass) (*OutcomeReport, error) {
 	if auditRowID == "" {
 		return nil, newError(ErrCodeConfig, "auditRowID is required", nil)
@@ -104,12 +107,14 @@ func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome O
 		return nil, newError(ErrCodeServiceUnavailable, "outcome report failed", err)
 	}
 	defer resp.Body.Close()
-	var out OutcomeReport
-	_ = json.NewDecoder(resp.Body).Decode(&out)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, newError(ErrCodeServiceUnavailable, fmt.Sprintf("outcome report returned %d", resp.StatusCode), nil)
 	}
-	return &out, nil
+	var out *OutcomeReport
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out == nil {
+		return nil, newError(ErrCodeServiceUnavailable, fmt.Sprintf("outcome report returned %d with an unreadable receipt; it may have been stored", resp.StatusCode), err)
+	}
+	return out, nil
 }
 
 // withoutRedirects is the client's HTTP client, following no redirect: a

@@ -4,6 +4,9 @@ package gate
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"reflect"
 	"sync/atomic"
 )
 
@@ -15,6 +18,8 @@ type Call struct {
 	// Key is everything the verify call declared; AnyScopeKey is the same
 	// without the scope, for a gate that only asks who is calling.
 	Key, AnyScopeKey string
+	// Request is the request the call was verified for.
+	Request Request
 	// AuditRowID is the call's row.
 	AuditRowID string
 	// Info returns a fresh copy of the verified token information.
@@ -32,6 +37,40 @@ func (c *Call) End() { c.ended.Store(true) }
 // Background runs an outcome report; a test replaces it to wait for the end.
 var Background = func(report func()) { go report() }
 
+// Request tells the request a gate serves from another one that carries the
+// same context, for example an item of a batch the handler dispatches itself.
+// The copies a middleware passes on (WithContext) keep the header map, the body
+// and the query. Whatever does not keep them counts as another request: the
+// gate then verifies for itself.
+type Request struct {
+	header http.Header
+	body   io.ReadCloser
+	query  string
+}
+
+// RequestOf notes what identifies r.
+func RequestOf(r *http.Request) Request {
+	q := ""
+	if r.URL != nil {
+		q = r.URL.RawQuery
+	}
+	return Request{header: r.Header, body: r.Body, query: q}
+}
+
+func (a Request) same(b Request) bool {
+	return a.query == b.query &&
+		reflect.ValueOf(a.header).Pointer() == reflect.ValueOf(b.header).Pointer() &&
+		sameBody(a.body, b.body)
+}
+
+func sameBody(a, b io.ReadCloser) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	// An app's own body type may not be comparable: == would panic.
+	return reflect.ValueOf(a).Comparable() && a == b
+}
+
 type callKey struct{}
 type reuseKey struct{}
 type adapterReportsKey struct{}
@@ -41,19 +80,22 @@ func WithCall(ctx context.Context, call *Call) context.Context {
 	return context.WithValue(ctx, callKey{}, call)
 }
 
-// AllowReuse marks the context of a gate's own verify call. Without the mark a
-// verify call is always a new one: a handler that verifies again gets a fresh
-// answer.
-func AllowReuse(ctx context.Context) context.Context {
-	return context.WithValue(ctx, reuseKey{}, true)
+// AllowReuse marks the context of a gate's own verify call for r. Without the
+// mark a verify call is always a new one: a handler that verifies again gets a
+// fresh answer.
+func AllowReuse(r *http.Request) context.Context {
+	return context.WithValue(r.Context(), reuseKey{}, RequestOf(r))
 }
 
 // Reusable returns the live call a gate may reuse, or nil.
 func Reusable(ctx context.Context) *Call {
-	if allowed, _ := ctx.Value(reuseKey{}).(bool); !allowed {
+	// Without the mark this is the zero Request, the same as no gate's.
+	asking, _ := ctx.Value(reuseKey{}).(Request)
+	call := live(ctx)
+	if call == nil || !call.Request.same(asking) {
 		return nil
 	}
-	return live(ctx)
+	return call
 }
 
 // ClaimReport tells a gate that wants to report owner's row whether it is the

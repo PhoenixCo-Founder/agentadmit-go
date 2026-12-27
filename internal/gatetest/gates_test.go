@@ -48,6 +48,7 @@ type hosted struct {
 	consent  string // the inline block, "" when absent
 	group    string // the Ledger's answer; "" is a 503
 	outcome  int
+	receipt  string
 	verifies []map[string]any
 	checks   []map[string]any
 	outcomes []string
@@ -61,7 +62,7 @@ func (h *hosted) logged() string              { h.Lock(); defer h.Unlock(); retu
 func newHosted(t *testing.T) (*hosted, *aa.Client) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	h := &hosted{consent: `{"granted":true,"source":"setting"}`, group: `{"granted":true,"source":"scope_setting"}`, outcome: 201}
+	h := &hosted{consent: `{"granted":true,"source":"setting"}`, group: `{"granted":true,"source":"scope_setting"}`, outcome: 201, receipt: "{}"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.Lock()
 		defer h.Unlock()
@@ -80,7 +81,7 @@ func newHosted(t *testing.T) (*hosted, *aa.Client) {
 			h.outcomes = append(h.outcomes, fmt.Sprint(row[len(row)-2], " ", body["outcome"], " ", body["status_class"]))
 			w.Header().Set("Location", "/elsewhere")
 			w.WriteHeader(h.outcome)
-			io.WriteString(w, "{}")
+			io.WriteString(w, h.receipt)
 		default:
 			h.verifies = append(h.verifies, body)
 			if h.refuse == len(h.verifies) {
@@ -143,6 +144,7 @@ type view struct {
 	ctx   context.Context
 	info  *aa.TokenInfo
 	write func(status int)
+	r     *http.Request
 }
 type handler func(v view) error
 
@@ -156,7 +158,7 @@ type kit struct {
 var kits = []kit{
 	{"net/http", func(c *aa.Client, gates []gateSpec, h handler, w http.ResponseWriter, r *http.Request) {
 		var next http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if err := h(view{r.Context(), aa.TokenFromContext(r.Context()), w.WriteHeader}); err != nil {
+			if err := h(view{r.Context(), aa.TokenFromContext(r.Context()), w.WriteHeader, r}); err != nil {
 				w.WriteHeader(500)
 			}
 		})
@@ -186,7 +188,7 @@ var kits = []kit{
 			}
 		}
 		e.POST("/x", append(chain, func(gc *gin.Context) {
-			if err := h(view{gc.Request.Context(), aggin.GetTokenInfo(gc), func(s int) { gc.AbortWithStatus(s) }}); err != nil {
+			if err := h(view{gc.Request.Context(), aggin.GetTokenInfo(gc), func(s int) { gc.AbortWithStatus(s) }, gc.Request}); err != nil {
 				gc.AbortWithStatus(500)
 			}
 		})...)
@@ -206,7 +208,7 @@ var kits = []kit{
 			}
 		}
 		e.POST("/x", func(ec echo.Context) error {
-			return h(view{ec.Request().Context(), agecho.GetTokenInfo(ec), ec.Response().WriteHeader})
+			return h(view{ec.Request().Context(), agecho.GetTokenInfo(ec), ec.Response().WriteHeader, ec.Request()})
 		}, chain...)
 		e.ServeHTTP(w, r)
 	}},
@@ -353,14 +355,122 @@ func TestTheHandlersOwnVerifyIsAlwaysNew(t *testing.T) {
 
 func TestARecordEndsWithItsCall(t *testing.T) {
 	each(t, func(t *testing.T, h *hosted, c *aa.Client, serve func(handler, string, ...gateSpec) int) {
-		var kept context.Context
-		serve(func(v view) error { kept = v.ctx; v.write(200); return nil }, agent, consentGate(quiet))
-		r := httptest.NewRequest("POST", "/x", nil).WithContext(kept)
-		r.Header.Set("Authorization", agent)
-		c.Middleware(scope)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(httptest.NewRecorder(), r)
+		var kept *http.Request
+		serve(func(v view) error { kept = v.r; v.write(200); return nil }, agent, consentGate(quiet))
+		c.Middleware(scope)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(httptest.NewRecorder(), kept)
 		verifies, _ := h.counts()
 		want(t, "verifies", verifies, 2)
 	})
+}
+
+// uncomparable is a body two of which cannot be compared with ==.
+type uncomparable struct {
+	io.Reader
+	_ []int
+}
+
+func (uncomparable) Close() error { return nil }
+
+// While the handler still runs it serves more requests itself, with its own
+// context and credential: each is a call of its own, with a report of its own.
+func TestAnotherRequestInsideTheHandlerIsItsOwnCall(t *testing.T) {
+	odd := uncomparable{Reader: strings.NewReader("a")}
+	for name, tc := range map[string]struct {
+		prepare, other func(r *http.Request) *http.Request
+		verifies       int
+	}{
+		"a new request": {nil, func(r *http.Request) *http.Request {
+			n := httptest.NewRequest("POST", "/x", nil).WithContext(r.Context())
+			n.Header.Set("Authorization", agent)
+			return n
+		}, 2},
+		"a clone": {nil, func(r *http.Request) *http.Request { return r.Clone(r.Context()) }, 2},
+		"a copy with another body": {nil, func(r *http.Request) *http.Request {
+			n := r.WithContext(r.Context())
+			n.Body = io.NopCloser(strings.NewReader("b"))
+			return n
+		}, 2},
+		"a copy without a body": {nil, func(r *http.Request) *http.Request {
+			n := r.WithContext(r.Context())
+			n.Body = nil
+			return n
+		}, 2},
+		"a copy with another query": {nil, func(r *http.Request) *http.Request {
+			n := r.WithContext(r.Context())
+			u := *r.URL
+			u.RawQuery = "id=2"
+			n.URL = &u
+			return n
+		}, 2},
+		"bodies that cannot be compared": {func(r *http.Request) *http.Request { r.Body = odd; return r },
+			func(r *http.Request) *http.Request { return r.WithContext(r.Context()) }, 2},
+		"the same request passed on":       {nil, func(r *http.Request) *http.Request { return r.WithContext(r.Context()) }, 1},
+		"the same request, without a body": {func(r *http.Request) *http.Request { r.Body = nil; return r }, func(r *http.Request) *http.Request { return r.WithContext(r.Context()) }, 1},
+	} {
+		for _, k := range kits {
+			t.Run(name+" "+k.name, func(t *testing.T) {
+				h, c := newHosted(t)
+				r := httptest.NewRequest("POST", "/x", strings.NewReader("a"))
+				if tc.prepare != nil {
+					r = tc.prepare(r)
+				}
+				r.Header.Set("Authorization", agent)
+				k.serve(c, []gateSpec{consentGate()}, func(v view) error {
+					k.serve(c, []gateSpec{scopeGate(scope)}, answer(409), httptest.NewRecorder(), tc.other(v.r))
+					v.write(200)
+					return nil
+				}, httptest.NewRecorder(), r)
+				verifies, _ := h.counts()
+				want(t, "verifies", verifies, tc.verifies)
+				expected := []string{"row-1 executed 2xx"}
+				if tc.verifies == 2 {
+					expected = append(expected, "row-2 failed 4xx")
+				}
+				got := h.reported()
+				sort.Strings(got)
+				want(t, "outcomes", got, expected)
+			})
+		}
+	}
+}
+
+func TestACanceledCallIsNotReportedAfterItsRequestWasReplaced(t *testing.T) {
+	for _, g := range []gateSpec{consentGate(), scopeGate(scope)} {
+		for _, k := range kits {
+			h, c := newHosted(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			r := httptest.NewRequest("POST", "/x", nil).WithContext(ctx)
+			r.Header.Set("Authorization", agent)
+			k.serve(c, []gateSpec{g}, func(v view) error {
+				*v.r = *v.r.WithContext(context.Background())
+				cancel()
+				v.write(200)
+				return nil
+			}, httptest.NewRecorder(), r)
+			want(t, k.name, h.reported(), []string{})
+		}
+	}
+}
+
+func TestAnUnreadableReceiptIsAFailedReport(t *testing.T) {
+	for _, body := range []string{"", `{"outcome_row_id":"o`, "<html>", "null", `[]`} {
+		h, c := newHosted(t)
+		h.receipt = body
+		c.ReportOutcomeForStatus("row-1", 200)
+		want(t, "sent once", h.reported(), []string{"row-1 executed 2xx"})
+		if got := h.logged(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "201") || !strings.Contains(got, "may have been stored") {
+			t.Errorf("%q: log: %q", body, got)
+		}
+		if out, err := c.ReportOutcome(context.Background(), "row-1", aa.OutcomeExecuted, nil); err == nil || out != nil {
+			t.Errorf("%q was taken for a receipt: %v", body, out)
+		}
+	}
+	h, c := newHosted(t)
+	h.receipt = `{"outcome_row_id":"o1","outcome":"executed"}`
+	out, err := c.ReportOutcome(context.Background(), "row-1", aa.OutcomeExecuted, nil)
+	if err != nil || out.OutcomeRowID != "o1" {
+		t.Errorf("receipt: %+v %v", out, err)
+	}
 }
 
 func TestAnotherClientVerifiesItself(t *testing.T) {
@@ -368,7 +478,7 @@ func TestAnotherClientVerifiesItself(t *testing.T) {
 	second, c2 := newHosted(t)
 	r := httptest.NewRequest("POST", "/x", nil)
 	r.Header.Set("Authorization", agent)
-	c1.CallerConsentMiddleware(*consentGate().consent)(c2.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))).
+	c1.CallerConsentMiddleware(*consentGate().consent)(c2.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }))).
 		ServeHTTP(httptest.NewRecorder(), r)
 	a, _ := first.counts()
 	b, _ := second.counts()
@@ -405,7 +515,7 @@ func TestAnEditedTokenInfoDoesNotSteerTheNextGate(t *testing.T) {
 		})
 	}
 	inner := c.MiddlewareWithOptions(aa.ScopeOptions{ReportOutcome: true}, scope)
-	end := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	end := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
 	r := httptest.NewRequest("POST", "/x", nil)
 	r.Header.Set("Authorization", agent)
 	c.CallerConsentMiddleware(*consentGate().consent)(edit(inner(edit(inner(edit(end)))))).ServeHTTP(httptest.NewRecorder(), r)
@@ -609,9 +719,20 @@ func TestARedirectIsNoReceiptForAReport(t *testing.T) {
 	}
 }
 
-// frontServers are a Gin and an Echo app with a middleware in front of the gate
+// frontServers are a net/http, a Gin and an Echo app with a middleware in front of the gate
 // that runs after it, on a real server.
 var frontServers = map[string]func(c *aa.Client, g gateSpec, after func(status int, write func(int))) http.Handler{
+	"net/http": func(c *aa.Client, g gateSpec, after func(int, func(int))) http.Handler {
+		mw := c.MiddlewareWithOptions(g.opts, g.scopes...)
+		if g.consent != nil {
+			mw = c.CallerConsentMiddleware(*g.consent)
+		}
+		gated := mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gated.ServeHTTP(w, r)
+			after(0, w.WriteHeader)
+		})
+	},
 	"gin": func(c *aa.Client, g gateSpec, after func(int, func(int))) http.Handler {
 		mw := aggin.MiddlewareWithOptions(c, g.opts, g.scopes...)
 		if g.consent != nil {
@@ -665,6 +786,9 @@ func TestAStatusLeftOpenIsReportedWhenItIsSent(t *testing.T) {
 					switch {
 					case failed:
 						want(t, "status", res.StatusCode, 500)
+						if name == "net/http" { // written through the writer in front: not seen
+							expected = []string{}
+						}
 					case name == "gin": // Gin sends it after every middleware: not seen
 						want(t, "status", res.StatusCode, 204)
 						expected = []string{}

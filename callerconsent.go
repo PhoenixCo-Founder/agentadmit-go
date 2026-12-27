@@ -87,8 +87,9 @@ type CallerConsentOptions struct {
 	// ReportOutcome (1.17.0) reports the response status of a permitted
 	// external agent call to AgentAdmit after the handler returned. Off by
 	// default; meant for routes that change something. Nothing is reported
-	// for a person, for in-app AI, for a call this gate refuses, or when the
-	// caller left before the end.
+	// for a person, for in-app AI, for a call this gate refuses, when the
+	// caller left before the end, or when the handler wrote no answer (see
+	// ScopeOptions.ReportOutcome).
 	ReportOutcome bool
 }
 
@@ -269,6 +270,7 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	kept := info.clone()
 	call := &gate.Call{
 		Owner:      c,
+		Request:    gate.RequestOf(r),
 		AuditRowID: info.AuditRowID,
 		Info:       func() any { return kept.clone() },
 	}

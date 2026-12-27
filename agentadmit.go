@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -843,7 +844,7 @@ func clonePtr[T any](p *T) *T {
 // app edits in one handler is not what the next gate reads.
 func (t *TokenInfo) clone() *TokenInfo {
 	out := clonePtr(t)
-	out.Scopes = append([]string(nil), t.Scopes...)
+	out.Scopes = slices.Clone(t.Scopes)
 	out.Consent = clonePtr(t.Consent)
 	if out.Presence = clonePtr(t.Presence); out.Presence != nil {
 		out.Presence.UV = clonePtr(t.Presence.UV)

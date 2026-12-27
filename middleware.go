@@ -71,7 +71,7 @@ func (c *Client) MiddlewareWithOptions(opts ScopeOptions, requiredScopes ...stri
 				return
 			}
 
-			info, err := c.ValidateContextWithTelemetry(gate.AllowReuse(r.Context()), token, requiredScopes,
+			info, err := c.ValidateContextWithTelemetry(gate.AllowReuse(r), token, requiredScopes,
 				RequestTelemetryWithOptions(r, opts, requiredScopes...))
 			if err != nil {
 				writeMiddlewareError(w, err)
@@ -108,7 +108,7 @@ func (c *Client) RequireAgentMiddlewareWithOptions(opts ScopeOptions, requiredSc
 				return
 			}
 
-			info, err := c.ValidateContextWithTelemetry(gate.AllowReuse(r.Context()), token, requiredScopes,
+			info, err := c.ValidateContextWithTelemetry(gate.AllowReuse(r), token, requiredScopes,
 				RequestTelemetryWithOptions(r, opts, requiredScopes...))
 			if err != nil {
 				writeMiddlewareError(w, err)
@@ -123,21 +123,25 @@ func (c *Client) RequireAgentMiddlewareWithOptions(opts ScopeOptions, requiredSc
 }
 
 // serveAndReport runs the handler and, when asked to, reports the call once by
-// the status it answered with.
+// the status it answered with. A handler that returned without writing left the
+// status open: a middleware in front may still send another one, for example
+// after a failed commit, and no middleware sees the 200 net/http sends itself.
+// Such a call is not reported.
 func (c *Client) serveAndReport(w http.ResponseWriter, r *http.Request, next http.Handler, auditRowID string, report bool) {
 	if !report || auditRowID == "" {
 		next.ServeHTTP(w, r)
 		return
 	}
+	ctx := r.Context() // a handler can replace the request in place
 	rec := &statusRecorder{ResponseWriter: w}
 	next.ServeHTTP(rec, r)
-	if rec.hijacked || r.Context().Err() != nil {
+	if rec.hijacked || ctx.Err() != nil {
 		return // no answer the SDK could see, or the caller left
 	}
-	c.ReportOutcomeForStatus(auditRowID, rec.Status())
+	c.ReportOutcomeForStatus(auditRowID, rec.status) // 0 when nothing was written: no report
 }
 
-// statusRecorder keeps the status really sent: the first final one.
+// statusRecorder keeps the status really sent: the first final one, 0 before.
 type statusRecorder struct {
 	http.ResponseWriter
 	status   int
@@ -177,13 +181,6 @@ func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
-
-func (r *statusRecorder) Status() int {
-	if r.status == 0 {
-		return http.StatusOK
-	}
-	return r.status
-}
 
 // writeMiddlewareError writes an appropriate HTTP error response based on the
 // AgentAdmitError code.

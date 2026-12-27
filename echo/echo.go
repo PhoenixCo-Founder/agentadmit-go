@@ -59,7 +59,7 @@ func MiddlewareWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOptio
 				return next(c)
 			}
 
-			info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request().Context()), token, requiredScopes,
+			info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request()), token, requiredScopes,
 				agentadmit.RequestTelemetryWithOptions(c.Request(), opts, requiredScopes...))
 			if err != nil {
 				return toEchoError(err)
@@ -91,7 +91,7 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 				})
 			}
 
-			info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request().Context()), token, requiredScopes,
+			info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request()), token, requiredScopes,
 				agentadmit.RequestTelemetryWithOptions(c.Request(), opts, requiredScopes...))
 			if err != nil {
 				return toEchoError(err)

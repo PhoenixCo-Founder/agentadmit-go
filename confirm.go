@@ -264,6 +264,11 @@ type ScopeOptions struct {
 	// status and the request context was not canceled. Aborted responses are
 	// left unreported. A 5xx answer is reported as OutcomeUnknown (1.17.0). A
 	// call the consent gate in front already reports is not reported twice.
+	//
+	// The status has to be written: a net/http handler that returns without
+	// writing is not reported (1.17.0; reported as 200 before), because a
+	// middleware in front may still answer with an error. Call
+	// w.WriteHeader(http.StatusNoContent) or write a body.
 	ReportOutcome bool
 }
 

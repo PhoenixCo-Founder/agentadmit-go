@@ -54,5 +54,10 @@ func TestACloneSharesNothing(t *testing.T) {
 		t.Fatalf("clone differs: %+v and %+v", info, kept)
 	}
 	assertNothingShared(t, "TokenInfo", reflect.ValueOf(info), reflect.ValueOf(kept))
-	(&TokenInfo{}).clone() // nothing set, nothing to follow
+	if got := (&TokenInfo{}).clone(); got.Scopes != nil {
+		t.Error("no scopes became an empty list")
+	}
+	if got := (&TokenInfo{Scopes: []string{}}).clone(); got.Scopes == nil {
+		t.Error("an empty list became none: JSON null in place of []")
+	}
 }
