@@ -420,7 +420,7 @@ func TestANamedGroupIsAskedFor(t *testing.T) {
 		inline, own string
 		status      int
 		asked       int
-	}{{yes, yes, 200, 1}, {yes, no, 403, 1}, {yes, "", 503, 1}, {yes, "null", 403, 1}, {yes, `[]`, 503, 1}, {no, yes, 403, 0}, {"", yes, 200, 1}, {"", no, 403, 1}} {
+	}{{yes, yes, 200, 1}, {yes, no, 403, 1}, {yes, "", 503, 1}, {yes, "null", 503, 1}, {yes, "{}", 503, 1}, {yes, `{"granted":null}`, 503, 1}, {yes, `[]`, 503, 1}, {no, yes, 403, 0}, {"", yes, 200, 1}, {"", no, 403, 1}} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
 				h.consent, h.group = tc.inline, tc.own

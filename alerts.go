@@ -24,6 +24,11 @@ func (c *Client) apiURL() string {
 // callManagementAPI makes an authenticated request to the AgentAdmit management API.
 // method must be "GET" or "POST". For GET, body should be nil.
 func (c *Client) callManagementAPI(ctx context.Context, method, path string, body interface{}) ([]byte, int, error) {
+	return c.callAPIWith(ctx, c.http, method, path, body)
+}
+
+// callAPIWith is callManagementAPI through the given HTTP client.
+func (c *Client) callAPIWith(ctx context.Context, httpClient *http.Client, method, path string, body interface{}) ([]byte, int, error) {
 	base := c.apiURL()
 	fullURL := base + path
 
@@ -44,7 +49,7 @@ func (c *Client) callManagementAPI(ctx context.Context, method, path string, bod
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.http.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("agentadmit: management API request failed: %w", err)
 	}

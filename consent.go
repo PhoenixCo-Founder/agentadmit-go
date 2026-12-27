@@ -54,13 +54,24 @@ func (c *Client) CheckConsentContext(ctx context.Context, appUserID, callerClass
 	if scopeGroup != nil {
 		req.ScopeGroup = *scopeGroup
 	}
-	respBytes, _, err := c.callManagementAPI(ctx, http.MethodPost, "/api/v1/consent/check", req)
+	respBytes, status, err := c.callAPIWith(ctx, c.withoutRedirects(), http.MethodPost, "/api/v1/consent/check", req)
 	if err != nil {
 		return nil, err
+	}
+	if status < 200 || status > 299 {
+		return nil, newAPIError(status, respBytes)
 	}
 	var verdict ConsentVerdict
 	if err := json.Unmarshal(respBytes, &verdict); err != nil {
 		return nil, fmt.Errorf("agentadmit: decode consent verdict: %w", err)
+	}
+	// Only a stated true or false is a verdict (1.17.0); anything else is no
+	// answer, and the caller of this function fails closed on the error.
+	var stated struct {
+		Granted *bool `json:"granted"`
+	}
+	if err := json.Unmarshal(respBytes, &stated); err != nil || stated.Granted == nil {
+		return nil, fmt.Errorf("agentadmit: the Consent Ledger answered without a verdict")
 	}
 	return &verdict, nil
 }

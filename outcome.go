@@ -99,11 +99,7 @@ func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome O
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("User-Agent", userAgent)
-	// A followed redirect would turn the POST into a GET and its page into a
-	// receipt.
-	direct := *c.http
-	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := direct.Do(req)
+	resp, err := c.withoutRedirects().Do(req)
 	if err != nil {
 		return nil, newError(ErrCodeServiceUnavailable, "outcome report failed", err)
 	}
@@ -114,4 +110,12 @@ func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome O
 		return nil, newError(ErrCodeServiceUnavailable, fmt.Sprintf("outcome report returned %d", resp.StatusCode), nil)
 	}
 	return &out, nil
+}
+
+// withoutRedirects is the client's HTTP client, following no redirect: a
+// followed one can turn the POST into a GET and another page into the answer.
+func (c *Client) withoutRedirects() *http.Client {
+	direct := *c.http
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &direct
 }

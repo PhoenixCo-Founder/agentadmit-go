@@ -188,6 +188,29 @@ func TestCheckConsent_Non200FailsClosed(t *testing.T) {
 	}
 }
 
+// TestCheckConsent_ARedirectIsNoVerdict: neither the page a redirect points to
+// nor the redirect's own body grants anything.
+func TestCheckConsent_ARedirectIsNoVerdict(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		calls := 0
+		client := newConsentClient(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				w.Header().Set("Location", "/elsewhere")
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte(`{"caller_class":"in_app_ai","granted":true,"source":"setting"}`))
+		})
+		verdict, err := client.CheckConsent("user_1", CallerClassInAppAI, nil)
+		if err == nil || verdict != nil {
+			t.Errorf("%d: verdict %+v, error %v", status, verdict, err)
+		}
+		if calls != 1 {
+			t.Errorf("%d: the redirect was followed", status)
+		}
+	}
+}
+
 // TestCheckConsent_MalformedBodyFailsClosed verifies that a 200 response
 // with a malformed JSON body returns an error and no verdict.
 func TestCheckConsent_MalformedBodyFailsClosed(t *testing.T) {
