@@ -17,12 +17,12 @@
 package aggin
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go"
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 	"github.com/gin-gonic/gin"
 )
 
@@ -59,7 +59,7 @@ func MiddlewareWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOptio
 			return
 		}
 
-		info, err := client.ValidateContextWithTelemetry(c.Request.Context(), token, requiredScopes,
+		info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request.Context()), token, requiredScopes,
 			agentadmit.RequestTelemetryWithOptions(c.Request, opts, requiredScopes...))
 		if err != nil {
 			abortWithError(c, err)
@@ -67,18 +67,7 @@ func MiddlewareWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOptio
 		}
 
 		c.Set(TokenInfoKey, info)
-		c.Next()
-		if opts.ReportOutcome && !c.IsAborted() && c.Request.Context().Err() == nil {
-			status := c.Writer.Status()
-			if status == 0 {
-				status = 200
-			}
-			statusClass := agentadmit.StatusClassFor(status)
-			outcome := agentadmit.OutcomeForStatus(status)
-			if info.AuditRowID != "" && statusClass != nil && outcome != nil {
-				go func() { _, _ = client.ReportOutcome(context.Background(), info.AuditRowID, *outcome, statusClass) }()
-			}
-		}
+		nextAndReport(c, client, info.AuditRowID, opts.ReportOutcome)
 	}
 }
 
@@ -101,7 +90,7 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 			return
 		}
 
-		info, err := client.ValidateContextWithTelemetry(c.Request.Context(), token, requiredScopes,
+		info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request.Context()), token, requiredScopes,
 			agentadmit.RequestTelemetryWithOptions(c.Request, opts, requiredScopes...))
 		if err != nil {
 			abortWithError(c, err)
@@ -109,18 +98,18 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 		}
 
 		c.Set(TokenInfoKey, info)
-		c.Next()
-		if opts.ReportOutcome && !c.IsAborted() && c.Request.Context().Err() == nil {
-			status := c.Writer.Status()
-			if status == 0 {
-				status = 200
-			}
-			statusClass := agentadmit.StatusClassFor(status)
-			outcome := agentadmit.OutcomeForStatus(status)
-			if info.AuditRowID != "" && statusClass != nil && outcome != nil {
-				go func() { _, _ = client.ReportOutcome(context.Background(), info.AuditRowID, *outcome, statusClass) }()
-			}
-		}
+		nextAndReport(c, client, info.AuditRowID, opts.ReportOutcome)
+	}
+}
+
+// nextAndReport runs the rest of the chain and, when asked to, reports the call
+// once by the status sent, a later handler's or gate's refusal included.
+func nextAndReport(c *gin.Context, client *agentadmit.Client, auditRowID string, report bool) {
+	ctx := c.Request.Context()
+	report = report && !gate.ReportedElsewhere(ctx, auditRowID)
+	c.Next()
+	if report && ctx.Err() == nil {
+		client.ReportOutcomeForStatus(auditRowID, c.Writer.Status())
 	}
 }
 
@@ -183,7 +172,7 @@ func abortWithError(c *gin.Context, err error) {
 func bearerToken(c *gin.Context) string {
 	auth := c.GetHeader("Authorization")
 	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
-		return auth[7:]
+		return strings.TrimSpace(auth[7:])
 	}
 	return ""
 }

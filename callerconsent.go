@@ -41,6 +41,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 )
 
 // accessTokenPrefix marks an AgentAdmit access token issued through the
@@ -68,14 +70,23 @@ type CallerConsentOptions struct {
 	// (403 insufficient_scope if the token does not carry it).
 	RequiredScope string
 
-	// ScopeGroup is an optional finer-than-class consent group for ledger
-	// checks. Nil means the class-wide verdict.
+	// ScopeGroup is an optional finer-than-class consent group. Nil means the
+	// class-wide verdict. With a group, a permitted agent call also asks the
+	// Consent Ledger for that group (one more hosted call, counted like any
+	// consent check).
 	ScopeGroup *string
 
 	// GateHuman also gates the human_session class against a stored
 	// human-session consent switch. Off by default: the human path belongs to
 	// your own permission model.
 	GateHuman bool
+
+	// ReportOutcome (1.17.0) reports the response status of a permitted
+	// external agent call to AgentAdmit after the handler returned. Off by
+	// default; meant for routes that change something. Nothing is reported
+	// for a person, for in-app AI, for a call this gate refuses, or when the
+	// caller left before the end.
+	ReportOutcome bool
 }
 
 type callerClassContextKey struct{}
@@ -174,7 +185,8 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	// state before this middleware returns its consent 403.
 	telemetry := RequestTelemetry(r, opts.RequiredScope)
 	telemetry.ConsentFirst = true
-	info, err := c.ValidateContextWithTelemetry(r.Context(), bearerToken(r), nil, telemetry)
+	token := bearerToken(r)
+	info, err := c.ValidateContextWithTelemetry(r.Context(), token, nil, telemetry)
 	if err != nil {
 		writeMiddlewareError(w, err)
 		return
@@ -182,8 +194,14 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 
 	// Resolve the consent verdict. decodeVerifyResponse drops a malformed
 	// consent block, so nil covers both absent and malformed.
+	//
+	// The inline verdict is the class-wide one: a verify call has no scope
+	// group. An inline refusal stands; after an inline grant a gate with a
+	// group asks the Ledger for that group too, because the data owner may
+	// have switched it off.
 	verdict := info.Consent
-	if verdict == nil {
+	hasGroup := opts.ScopeGroup != nil && *opts.ScopeGroup != ""
+	if verdict == nil || (verdict.Granted && hasGroup) {
 		owner := info.UserID
 		if owner == "" {
 			writeJSONError(w, http.StatusServiceUnavailable,
@@ -220,7 +238,19 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	// The resolved verdict travels with the TokenInfo on the request context,
 	// exactly as an inline verdict does.
 	info.Consent = verdict
-	next.ServeHTTP(w, r.WithContext(contextWithToken(r.Context(), info)))
+	body := verifyRequest{Token: token}
+	applyTelemetry(&body, telemetry)
+	kept := info.clone()
+	call := &gate.Call{
+		Owner:      c,
+		AuditRowID: info.AuditRowID,
+		Reports:    opts.ReportOutcome || gate.AdapterReports(r.Context()),
+		Info:       func() any { return kept.clone() },
+	}
+	call.Key, call.AnyScopeKey = callKeys(body)
+	defer call.End()
+	ctx := gate.WithCall(contextWithToken(r.Context(), info), call)
+	c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, opts.ReportOutcome)
 }
 
 // serveLedgerGated enforces a token-less caller class (in_app_ai, or

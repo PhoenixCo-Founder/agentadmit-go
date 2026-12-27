@@ -262,8 +262,8 @@ type ScopeOptions struct {
 	// ReportOutcome enables the post-handler outcome hook. When true, the
 	// middleware reports only after the app handler returns with a valid HTTP
 	// status and the request context was not canceled. Aborted responses are
-	// left unreported; use ReportOutcome directly if your app must record
-	// OutcomeUnknown.
+	// left unreported. A 5xx answer is reported as OutcomeUnknown (1.17.0). A
+	// call the consent gate in front already reports is not reported twice.
 	ReportOutcome bool
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"math/rand"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 )
 
 const (
@@ -44,6 +47,7 @@ type Client struct {
 	apiURLStr  string
 	http       *http.Client
 	maxRetries int
+	errorLog   *log.Logger
 
 	// sleep waits for d or until ctx is cancelled. Overridable in tests so
 	// retry behavior can be asserted without real waits.
@@ -129,6 +133,7 @@ func New(cfg Config) (*Client, error) {
 		apiURLStr:  apiURLStr,
 		http:       &http.Client{Timeout: timeout},
 		maxRetries: maxRetries,
+		errorLog:   cfg.ErrorLog,
 		sleep: func(ctx context.Context, d time.Duration) error {
 			select {
 			case <-ctx.Done():
@@ -205,6 +210,16 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		}
 	}
 	applyTelemetry(&reqBody, tel)
+	if info := c.reusedCall(ctx, reqBody); info != nil {
+		if missing := missingScopes(info.Scopes, requiredScopes); len(missing) > 0 {
+			scopeErr := newError(ErrCodeInsufficientScopes,
+				fmt.Sprintf("token missing required scopes: %v", missing), nil)
+			scopeErr.RequiredScopes = missing
+			scopeErr.GrantedScopes = info.Scopes
+			return nil, scopeErr
+		}
+		return info, nil
+	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, newError(ErrCodeConfig, "failed to marshal verify request", err)
@@ -757,6 +772,63 @@ func TokenFromContext(ctx context.Context) *TokenInfo {
 // Used internally by middleware.
 func contextWithToken(ctx context.Context, info *TokenInfo) context.Context {
 	return context.WithValue(ctx, tokenContextKey, info)
+}
+
+// callKeys names a verify call by everything it declares except consent_first
+// and the local scope list; the second key leaves the scope out too.
+func callKeys(body verifyRequest) (key, anyScope string) {
+	body.Scopes, body.ConsentFirst = nil, false
+	full, err := json.Marshal(body)
+	if err != nil {
+		return "", ""
+	}
+	body.ScopeUsed = ""
+	bare, _ := json.Marshal(body)
+	return string(full), string(bare)
+}
+
+// reusedCall returns the consent gate's answer when a gate behind it, on the
+// same request, is about to verify exactly the same call (1.17.0); else nil.
+func (c *Client) reusedCall(ctx context.Context, body verifyRequest) *TokenInfo {
+	call := gate.Reusable(ctx)
+	if call == nil || call.Owner != any(c) {
+		return nil
+	}
+	key, _ := callKeys(body)
+	whoOnly := body.ScopeUsed == "" && len(body.Scopes) == 0
+	if key == "" || (key != call.Key && !(whoOnly && key == call.AnyScopeKey)) {
+		return nil
+	}
+	info, _ := call.Info().(*TokenInfo)
+	return info
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// clone copies the token information with everything it points at, so what an
+// app edits in one handler is not what the next gate reads.
+func (t *TokenInfo) clone() *TokenInfo {
+	out := clonePtr(t)
+	out.Scopes = append([]string(nil), t.Scopes...)
+	out.Consent = clonePtr(t.Consent)
+	if out.Presence = clonePtr(t.Presence); out.Presence != nil {
+		out.Presence.UV = clonePtr(t.Presence.UV)
+	}
+	out.ActionConfirmation = clonePtr(t.ActionConfirmation)
+	out.ConsumedReceipt = clonePtr(t.ConsumedReceipt)
+	if out.DesignatedAgent = clonePtr(t.DesignatedAgent); out.DesignatedAgent != nil {
+		out.DesignatedAgent.Model = clonePtr(t.DesignatedAgent.Model)
+	}
+	if out.AgentReported = clonePtr(t.AgentReported); out.AgentReported != nil {
+		out.AgentReported.Model = clonePtr(t.AgentReported.Model)
+	}
+	return out
 }
 
 // missingScopes returns scopes from required that are absent from granted.

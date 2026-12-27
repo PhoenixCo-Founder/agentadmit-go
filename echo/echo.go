@@ -17,13 +17,13 @@
 package agecho
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go"
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 	"github.com/labstack/echo/v4"
 )
 
@@ -59,26 +59,15 @@ func MiddlewareWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOptio
 				return next(c)
 			}
 
-			info, err := client.ValidateContextWithTelemetry(c.Request().Context(), token, requiredScopes,
+			info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request().Context()), token, requiredScopes,
 				agentadmit.RequestTelemetryWithOptions(c.Request(), opts, requiredScopes...))
 			if err != nil {
 				return toEchoError(err)
 			}
 
 			c.Set(TokenInfoKey, info)
-			err = next(c)
-			if err == nil && opts.ReportOutcome && c.Request().Context().Err() == nil {
-				status := c.Response().Status
-				if status == 0 {
-					status = 200
-				}
-				statusClass := agentadmit.StatusClassFor(status)
-				outcome := agentadmit.OutcomeForStatus(status)
-				if info.AuditRowID != "" && statusClass != nil && outcome != nil {
-					go func() { _, _ = client.ReportOutcome(context.Background(), info.AuditRowID, *outcome, statusClass) }()
-				}
-			}
-			return err
+			report := opts.ReportOutcome && !gate.ReportedElsewhere(c.Request().Context(), info.AuditRowID)
+			return nextAndReport(c, next, client, info.AuditRowID, report)
 		}
 	}
 }
@@ -102,28 +91,35 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 				})
 			}
 
-			info, err := client.ValidateContextWithTelemetry(c.Request().Context(), token, requiredScopes,
+			info, err := client.ValidateContextWithTelemetry(gate.AllowReuse(c.Request().Context()), token, requiredScopes,
 				agentadmit.RequestTelemetryWithOptions(c.Request(), opts, requiredScopes...))
 			if err != nil {
 				return toEchoError(err)
 			}
 
 			c.Set(TokenInfoKey, info)
-			err = next(c)
-			if err == nil && opts.ReportOutcome && c.Request().Context().Err() == nil {
-				status := c.Response().Status
-				if status == 0 {
-					status = 200
-				}
-				statusClass := agentadmit.StatusClassFor(status)
-				outcome := agentadmit.OutcomeForStatus(status)
-				if info.AuditRowID != "" && statusClass != nil && outcome != nil {
-					go func() { _, _ = client.ReportOutcome(context.Background(), info.AuditRowID, *outcome, statusClass) }()
-				}
-			}
-			return err
+			report := opts.ReportOutcome && !gate.ReportedElsewhere(c.Request().Context(), info.AuditRowID)
+			return nextAndReport(c, next, client, info.AuditRowID, report)
 		}
 	}
+}
+
+// nextAndReport runs the handler and, when asked to, reports the call once by
+// the status sent. An error the handler returns becomes a response only after
+// every middleware returned: that status is read when Echo sends it.
+func nextAndReport(c echo.Context, next echo.HandlerFunc, client *agentadmit.Client, auditRowID string, report bool) error {
+	ctx := c.Request().Context()
+	err := next(c)
+	if !report || ctx.Err() != nil {
+		return err
+	}
+	res := c.Response()
+	if err == nil {
+		client.ReportOutcomeForStatus(auditRowID, res.Status)
+	} else if !res.Committed {
+		res.Before(func() { client.ReportOutcomeForStatus(auditRowID, res.Status) })
+	}
+	return err
 }
 
 // GetTokenInfo retrieves the validated *agentadmit.TokenInfo from the Echo
@@ -209,7 +205,7 @@ func toEchoError(err error) error {
 func bearerToken(c echo.Context) string {
 	auth := c.Request().Header.Get("Authorization")
 	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
-		return auth[7:]
+		return strings.TrimSpace(auth[7:])
 	}
 	return ""
 }

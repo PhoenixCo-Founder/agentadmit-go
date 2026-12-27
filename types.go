@@ -17,7 +17,10 @@
 //	// info.Active, info.AppID, info.Scopes, info.ExpiresAt
 package agentadmit
 
-import "time"
+import (
+	"log"
+	"time"
+)
 
 // Config holds the configuration for an AgentAdmit client.
 type Config struct {
@@ -41,6 +44,11 @@ type Config struct {
 	// APIURL is the AgentAdmit management API base URL.
 	// Defaults to "https://api.agentadmit.com".
 	APIURL string
+
+	// ErrorLog (1.17.0) receives one line when an outcome report sent in the
+	// background fails; no caller is left to return that error to. If nil,
+	// the log package's standard logger is used, as net/http's Server does.
+	ErrorLog *log.Logger
 }
 
 // Verify error codes — returned by /api/v1/verify with HTTP 200 and

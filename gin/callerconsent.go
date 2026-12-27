@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go"
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 	"github.com/gin-gonic/gin"
 )
 
@@ -34,6 +35,9 @@ import (
 func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptions) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		permitted := false
+		report := opts.ReportOutcome
+		core := opts
+		core.ReportOutcome = false // Gin, not the core, sees the status sent
 		inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			permitted = true
 			// The core middleware attached caller class, consent verdict, and
@@ -42,14 +46,20 @@ func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptio
 			c.Request = r
 			if info := agentadmit.TokenFromContext(r.Context()); info != nil {
 				c.Set(TokenInfoKey, info)
+				auditRowID := info.AuditRowID
+				c.Next()
+				if report && r.Context().Err() == nil {
+					client.ReportOutcomeForStatus(auditRowID, c.Writer.Status())
+				}
+				return
 			}
+			c.Next()
 		})
-		client.CallerConsentMiddleware(opts)(inner).ServeHTTP(c.Writer, c.Request)
+		client.CallerConsentMiddleware(core)(inner).ServeHTTP(c.Writer,
+			c.Request.WithContext(gate.WithAdapterReports(c.Request.Context(), report)))
 		if !permitted {
 			// The core middleware wrote the denial (401/403/503) to c.Writer.
 			c.Abort()
-			return
 		}
-		c.Next()
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 )
@@ -26,15 +27,45 @@ func StatusClassFor(statusCode int) *StatusClass {
 	return &klass
 }
 
+// OutcomeForStatus maps a response status to the outcome the middleware
+// reports: below 400 executed, 400 to 499 failed, 500 to 599 unknown (1.17.0;
+// failed before): a server error does not say whether the action took effect.
 func OutcomeForStatus(statusCode int) *Outcome {
 	if StatusClassFor(statusCode) == nil {
 		return nil
 	}
 	outcome := OutcomeExecuted
-	if statusCode >= 400 {
+	if statusCode >= 500 {
+		outcome = OutcomeUnknown
+	} else if statusCode >= 400 {
 		outcome = OutcomeFailed
 	}
 	return &outcome
+}
+
+// ReportOutcomeForStatus (1.17.0) reports a verified call by the HTTP status
+// the app answered with, in the background: it returns at once and never
+// changes the response. A failed report is one line in Config.ErrorLog. It is
+// what ReportOutcome: true does, for an app whose own gate calls Validate. It
+// does nothing without an audit row id or with a status outside 100 to 599.
+func (c *Client) ReportOutcomeForStatus(auditRowID string, statusCode int) {
+	statusClass, outcome := StatusClassFor(statusCode), OutcomeForStatus(statusCode)
+	if auditRowID == "" || statusClass == nil || outcome == nil {
+		return
+	}
+	go func() {
+		if _, err := c.ReportOutcome(context.Background(), auditRowID, *outcome, statusClass); err != nil {
+			c.logf("agentadmit: outcome report for audit row %s failed: %v", auditRowID, err)
+		}
+	}()
+}
+
+func (c *Client) logf(format string, args ...any) {
+	if c.errorLog != nil {
+		c.errorLog.Printf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome Outcome, statusClass *StatusClass) (*OutcomeReport, error) {
