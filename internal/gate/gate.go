@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"sync/atomic"
 )
@@ -40,25 +41,26 @@ var Background = func(report func()) { go report() }
 // Request tells the request a gate serves from another one that carries the
 // same context, for example an item of a batch the handler dispatches itself.
 // The copies a middleware passes on (WithContext) keep the header map, the body
-// and the query. Whatever does not keep them counts as another request: the
+// and the URL. Whatever does not keep them counts as another request: the
 // gate then verifies for itself.
 type Request struct {
 	header http.Header
 	body   io.ReadCloser
-	query  string
+	url    *url.URL
+	target url.URL // what url said then: it can be edited in place
 }
 
 // RequestOf notes what identifies r.
 func RequestOf(r *http.Request) Request {
-	q := ""
+	id := Request{header: r.Header, body: r.Body, url: r.URL}
 	if r.URL != nil {
-		q = r.URL.RawQuery
+		id.target = *r.URL
 	}
-	return Request{header: r.Header, body: r.Body, query: q}
+	return id
 }
 
 func (a Request) same(b Request) bool {
-	return a.query == b.query &&
+	return a.url == b.url && a.target == b.target &&
 		reflect.ValueOf(a.header).Pointer() == reflect.ValueOf(b.header).Pointer() &&
 		sameBody(a.body, b.body)
 }

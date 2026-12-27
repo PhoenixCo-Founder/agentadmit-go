@@ -62,7 +62,7 @@ func (h *hosted) logged() string              { h.Lock(); defer h.Unlock(); retu
 func newHosted(t *testing.T) (*hosted, *aa.Client) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	h := &hosted{consent: `{"granted":true,"source":"setting"}`, group: `{"granted":true,"source":"scope_setting"}`, outcome: 201, receipt: "{}"}
+	h := &hosted{consent: `{"granted":true,"source":"setting"}`, group: `{"granted":true,"source":"scope_setting"}`, outcome: 201, receipt: `{"outcome_row_id":"o1","outcome":"%s","status_class":null}`}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.Lock()
 		defer h.Unlock()
@@ -81,7 +81,7 @@ func newHosted(t *testing.T) (*hosted, *aa.Client) {
 			h.outcomes = append(h.outcomes, fmt.Sprint(row[len(row)-2], " ", body["outcome"], " ", body["status_class"]))
 			w.Header().Set("Location", "/elsewhere")
 			w.WriteHeader(h.outcome)
-			io.WriteString(w, h.receipt)
+			io.WriteString(w, strings.Replace(h.receipt, "%s", fmt.Sprint(body["outcome"]), 1))
 		default:
 			h.verifies = append(h.verifies, body)
 			if h.refuse == len(h.verifies) {
@@ -384,7 +384,18 @@ func TestAnotherRequestInsideTheHandlerIsItsOwnCall(t *testing.T) {
 			n.Header.Set("Authorization", agent)
 			return n
 		}, 2},
-		"a clone": {nil, func(r *http.Request) *http.Request { return r.Clone(r.Context()) }, 2},
+		"a new request that borrows the headers, both without a body": {func(r *http.Request) *http.Request { r.Body = http.NoBody; return r }, func(r *http.Request) *http.Request {
+			n, _ := http.NewRequestWithContext(r.Context(), "POST", "/x", nil)
+			n.Header, n.Body = r.Header, http.NoBody
+			return n
+		}, 2},
+		"a copy with headers of its own": {nil, func(r *http.Request) *http.Request {
+			n := r.WithContext(r.Context())
+			n.Header = r.Header.Clone()
+			return n
+		}, 2},
+		"the URL edited in place": {nil, func(r *http.Request) *http.Request { r.URL.RawQuery = "id=2"; return r }, 2},
+		"a clone":                 {nil, func(r *http.Request) *http.Request { return r.Clone(r.Context()) }, 2},
 		"a copy with another body": {nil, func(r *http.Request) *http.Request {
 			n := r.WithContext(r.Context())
 			n.Body = io.NopCloser(strings.NewReader("b"))
@@ -453,7 +464,8 @@ func TestACanceledCallIsNotReportedAfterItsRequestWasReplaced(t *testing.T) {
 }
 
 func TestAnUnreadableReceiptIsAFailedReport(t *testing.T) {
-	for _, body := range []string{"", `{"outcome_row_id":"o`, "<html>", "null", `[]`} {
+	for _, body := range []string{"", `{"outcome_row_id":"o`, "<html>", "null", `[]`, "{}", `{"error":"not stored"}`, `{"outcome_row_id":"o1"}`, `{"outcome":"executed"}`,
+		`{"outcome_row_id":"o1","outcome":"failed"}`, `{"outcome_row_id":"o1","outcome":"executed"}<html>`, `{"outcome_row_id":"o1","outcome":"executed","chain_seq":"x"}`} {
 		h, c := newHosted(t)
 		h.receipt = body
 		c.ReportOutcomeForStatus("row-1", 200)
