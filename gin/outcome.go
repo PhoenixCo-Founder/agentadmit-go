@@ -1,9 +1,7 @@
 package aggin
 
 import (
-	"bufio"
 	"context"
-	"net"
 	"net/http"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go"
@@ -16,12 +14,13 @@ type watchedWriter struct {
 	gin.ResponseWriter
 	ctx    context.Context
 	report func(status int)
-	// open: the gate has returned and no status has been sent yet.
+	// open: the gate has returned and nothing has been reported yet.
 	open bool
-	// lost: a hijack was tried. What the new owner of the connection answers
-	// is not seen, and after a refused hijack Gin no longer sends the status
-	// it holds.
-	lost bool
+	// seen: the status was sent by a write through this writer. Gin's own
+	// Written also turns true with a hijack, refused or not, and with a write
+	// through a writer kept from before; the status it holds then says
+	// nothing about what the caller got.
+	seen bool
 }
 
 func watch(ctx context.Context, c *gin.Context, client *agentadmit.Client, auditRowID string) *watchedWriter {
@@ -42,38 +41,36 @@ func watch(ctx context.Context, c *gin.Context, client *agentadmit.Client, audit
 // It is not reported: what a middleware in front made of it is unknown.
 func (w *watchedWriter) done() {
 	w.open = true
-	if w.Written() {
-		w.sent()
-	}
+	w.settle()
 }
 
-func (w *watchedWriter) sent() {
-	if !w.open || w.lost || w.ctx.Err() != nil {
+func (w *watchedWriter) settle() {
+	if !w.open || !w.seen || w.ctx.Err() != nil {
 		return
 	}
 	w.open = false
 	w.report(w.Status())
 }
 
-func (w *watchedWriter) WriteHeaderNow() { w.ResponseWriter.WriteHeaderNow(); w.sent() }
+func (w *watchedWriter) send(write func()) {
+	before := w.Written()
+	write()
+	w.seen = w.seen || !before
+	w.settle()
+}
 
-func (w *watchedWriter) Write(b []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(b)
-	w.sent()
+func (w *watchedWriter) WriteHeaderNow() { w.send(w.ResponseWriter.WriteHeaderNow) }
+
+func (w *watchedWriter) Flush() { w.send(w.ResponseWriter.Flush) }
+
+func (w *watchedWriter) Write(b []byte) (n int, err error) {
+	w.send(func() { n, err = w.ResponseWriter.Write(b) })
 	return n, err
 }
 
-func (w *watchedWriter) WriteString(s string) (int, error) {
-	n, err := w.ResponseWriter.WriteString(s)
-	w.sent()
+func (w *watchedWriter) WriteString(s string) (n int, err error) {
+	w.send(func() { n, err = w.ResponseWriter.WriteString(s) })
 	return n, err
-}
-
-func (w *watchedWriter) Flush() { w.ResponseWriter.Flush(); w.sent() }
-
-func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	w.lost = true
-	return w.ResponseWriter.Hijack()
 }
 
 // Unwrap lets http.ResponseController reach the writer below.
