@@ -26,6 +26,9 @@ import (
 // the core middleware has already written the JSON error response and the
 // Gin chain is aborted.
 //
+// With opts.ReportOutcome set, a status that is only set, c.Status(204), is not
+// reported; see MiddlewareWithOptions.
+//
 // Usage:
 //
 //	r.GET("/api/records", aggin.CallerConsent(client, agentadmit.CallerConsentOptions{
@@ -44,18 +47,20 @@ func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptio
 			// (external-agent path) TokenInfo to the request context — carry
 			// them into the rest of the Gin chain.
 			c.Request = r
-			if info := agentadmit.TokenFromContext(r.Context()); info != nil {
+			ctx := r.Context()
+			info := agentadmit.TokenFromContext(ctx)
+			if info != nil {
 				c.Set(TokenInfoKey, info)
-				// Read before the handler can change it. A person's call inside
-				// an agent's still finds the outer row here; it is not its own.
-				auditRowID := info.AuditRowID
+			}
+			// A person's call inside an agent's still finds the outer row
+			// here; it is not its own.
+			if !report || info == nil || agentadmit.CallerClassFromContext(ctx) != agentadmit.CallerClassExternalAgent {
 				c.Next()
-				if report && agentadmit.CallerClassFromContext(r.Context()) == agentadmit.CallerClassExternalAgent {
-					reportWhenSent(r.Context(), c, client, auditRowID)
-				}
 				return
 			}
+			w := watch(ctx, c, client, info.AuditRowID)
 			c.Next()
+			w.done()
 		})
 		client.CallerConsentMiddleware(core)(inner).ServeHTTP(c.Writer,
 			c.Request.WithContext(gate.WithAdapterReports(c.Request.Context(), report)))

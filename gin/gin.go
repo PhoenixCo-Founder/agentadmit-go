@@ -51,6 +51,11 @@ func Middleware(client *agentadmit.Client, requiredScopes ...string) gin.Handler
 // net/http middleware, carrying the confirmation link. The agent's
 // X-AgentAdmit-Action-Attestation header is forwarded on every route, with
 // or without options.
+//
+// With opts.ReportOutcome set, the status reported is the one seen being sent.
+// A handler that only sets a status, c.Status(204), leaves the sending to Gin,
+// after every middleware has returned: that call is not reported. Follow it
+// with c.Writer.WriteHeaderNow() to have it reported.
 func MiddlewareWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOptions, requiredScopes ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := bearerToken(c)
@@ -107,10 +112,13 @@ func RequireAgentWithOptions(client *agentadmit.Client, opts agentadmit.ScopeOpt
 func nextAndReport(c *gin.Context, client *agentadmit.Client, auditRowID string, report bool) {
 	ctx := c.Request.Context()
 	report = report && gate.ClaimReport(ctx, client, auditRowID)
-	c.Next()
-	if report {
-		reportWhenSent(ctx, c, client, auditRowID)
+	if !report {
+		c.Next()
+		return
 	}
+	w := watch(ctx, c, client, auditRowID)
+	c.Next()
+	w.done()
 }
 
 // GetActionConfirmation returns the confirm-each-time confirmation the hosted

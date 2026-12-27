@@ -731,8 +731,18 @@ func TestGinEveryWayAMiddlewareInFrontCanAnswer(t *testing.T) {
 		"a flush":            {stopped, func(c *gin.Context) { c.Status(500); c.Writer.Flush() }, ended},
 		"a string":           {stopped, func(c *gin.Context) { c.Status(500); c.Writer.WriteString("x") }, ended},
 		"bytes":              {stopped, func(c *gin.Context) { c.Status(500); c.Writer.Write([]byte("x")) }, ended},
+		"in two writes":      {stopped, func(c *gin.Context) { c.Status(500); c.Writer.WriteString("x"); c.Writer.WriteString("y") }, ended},
 		"stopped, no answer": {stopped, nothing, []string{}},
 		"failed, no answer":  {broken, nothing, []string{}},
+		"the handler's hijack": {func(c *gin.Context) {
+			if conn, _, err := http.NewResponseController(c.Writer).Hijack(); err == nil {
+				conn.Close()
+			}
+		}, nothing, []string{}},
+		"a request replaced in place": {func(c *gin.Context) {
+			*c.Request = *c.Request.WithContext(context.Background())
+			c.JSON(200, gin.H{})
+		}, nothing, []string{"row-1 executed 2xx"}},
 		"a hijack": {status, func(c *gin.Context) {
 			if conn, _, err := c.Writer.Hijack(); err == nil {
 				conn.Close()
@@ -740,25 +750,28 @@ func TestGinEveryWayAMiddlewareInFrontCanAnswer(t *testing.T) {
 			c.Writer.WriteString("x") // refused: the connection is no longer Gin's
 		}, []string{}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			h, c := newHosted(t)
-			e := gin.New()
-			e.Use(func(c *gin.Context) { c.Next(); tc.front(c) })
-			e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), tc.handler)
-			done := make(chan struct{})
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				defer close(done)
-				e.ServeHTTP(w, r)
-			}))
-			defer server.Close()
-			r, _ := http.NewRequest("POST", server.URL+"/x", nil)
-			r.Header.Set("Authorization", agent)
-			if res, err := http.DefaultClient.Do(r); err == nil {
-				res.Body.Close()
-			}
-			<-done
-			want(t, "outcomes", h.reported(), tc.want)
-		})
+		for _, path := range []string{"/x", "/scope"} {
+			t.Run(name+path, func(t *testing.T) {
+				h, c := newHosted(t)
+				e := gin.New()
+				e.Use(func(c *gin.Context) { c.Next(); tc.front(c) })
+				e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), tc.handler)
+				e.POST("/scope", aggin.MiddlewareWithOptions(c, aa.ScopeOptions{ReportOutcome: true}, scope), tc.handler)
+				done := make(chan struct{})
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer close(done)
+					e.ServeHTTP(w, r)
+				}))
+				defer server.Close()
+				r, _ := http.NewRequest("POST", server.URL+path, nil)
+				r.Header.Set("Authorization", agent)
+				if res, err := http.DefaultClient.Do(r); err == nil {
+					res.Body.Close()
+				}
+				<-done
+				want(t, "outcomes", h.reported(), tc.want)
+			})
+		}
 	}
 }
 
@@ -804,7 +817,7 @@ func TestGinCancelingIsNotAnAnswer(t *testing.T) {
 	want(t, "outcomes", h.reported(), []string{})
 }
 
-func TestGinAFailedHijackLeavesTheAnswerToBeReported(t *testing.T) {
+func TestGinNothingIsReportedAfterARefusedHijack(t *testing.T) {
 	h, c := newHosted(t)
 	e := gin.New()
 	e.Use(func(c *gin.Context) {
@@ -814,13 +827,13 @@ func TestGinAFailedHijackLeavesTheAnswerToBeReported(t *testing.T) {
 		}
 		c.JSON(500, gin.H{})
 	})
-	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) { c.Abort() })
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) { c.Status(409); c.Abort() })
 	r := httptest.NewRequest("POST", "/x", nil)
 	r.Header.Set("Authorization", agent)
 	w := httptest.NewRecorder()
 	e.ServeHTTP(refusingHijacker{w}, r)
-	want(t, "status", w.Code, 200) // Gin closes the status with any hijack
-	want(t, "outcomes", h.reported(), []string{"row-1 executed 2xx"})
+	want(t, "status", w.Code, 200) // not the 409 Gin still holds
+	want(t, "outcomes", h.reported(), []string{})
 }
 
 type refusingHijacker struct{ *httptest.ResponseRecorder }
@@ -860,4 +873,20 @@ func TestAPersonsCallInsideAnAgentsReportsNothingOfItsOwn(t *testing.T) {
 			want(t, "outcomes", h.reported(), expected)
 		})
 	}
+}
+
+func TestGinAReportedCallKeepsItsResponseController(t *testing.T) {
+	_, c := newHosted(t)
+	e := gin.New()
+	var err error
+	e.POST("/x", aggin.CallerConsent(c, *consentGate().consent), func(c *gin.Context) {
+		err = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(time.Minute))
+	})
+	server := httptest.NewServer(e)
+	defer server.Close()
+	r, _ := http.NewRequest("POST", server.URL+"/x", nil)
+	r.Header.Set("Authorization", agent)
+	res, _ := http.DefaultClient.Do(r)
+	res.Body.Close()
+	want(t, "error", err, nil)
 }
