@@ -365,6 +365,22 @@ func TestAnotherClientVerifiesItself(t *testing.T) {
 	want(t, "verifies", []int{a, b}, []int{1, 1})
 }
 
+func TestAChangedTokenIsVerifiedByEveryGate(t *testing.T) {
+	for _, scopes := range [][]string{{scope}, nil} {
+		h, c := newHosted(t)
+		inner := c.Middleware(scopes...)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		swap := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Header.Set("Authorization", "Bearer ag_at_other")
+			inner.ServeHTTP(w, r)
+		})
+		r := httptest.NewRequest("POST", "/x", nil)
+		r.Header.Set("Authorization", agent)
+		c.CallerConsentMiddleware(*consentGate(quiet).consent)(swap).ServeHTTP(httptest.NewRecorder(), r)
+		verifies, _ := h.counts()
+		want(t, "verifies", verifies, 2)
+	}
+}
+
 func TestAnEditedTokenInfoDoesNotSteerTheNextGate(t *testing.T) {
 	h, c := newHosted(t)
 	seen := []string{}
