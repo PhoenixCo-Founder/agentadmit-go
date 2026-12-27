@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 const DefaultAPIURL = "https://api.agentadmit.com"
@@ -29,8 +30,7 @@ func (c *Client) callManagementAPI(ctx context.Context, method, path string, bod
 
 // callAPIWith is callManagementAPI through the given HTTP client.
 func (c *Client) callAPIWith(ctx context.Context, httpClient *http.Client, method, path string, body interface{}) ([]byte, int, error) {
-	base := c.apiURL()
-	fullURL := base + path
+	fullURL := strings.TrimRight(c.apiURL(), "/") + path
 
 	var bodyReader io.Reader
 	if body != nil {

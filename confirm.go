@@ -228,8 +228,8 @@ type ScopeOptions struct {
 	// Setting it opts the route into confirm-each-time telemetry: the
 	// middleware reads the request body once (re-buffering it so the handler
 	// still reads it in full), sends "sha256:<hex>" over those exact bytes as
-	// the request digest, and sends the summary, trimmed and capped at 200
-	// characters. The summary is shown as the headline of the hosted
+	// the request digest, and sends the summary, trimmed and cut at 200
+	// UTF-16 code units (an emoji counts as two). The summary is shown as the headline of the hosted
 	// confirmation page and committed into the passkey signature; AgentAdmit
 	// does not verify it against the request.
 	ActionSummary func(r *http.Request, body []byte) string

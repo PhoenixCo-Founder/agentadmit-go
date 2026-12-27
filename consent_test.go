@@ -188,6 +188,30 @@ func TestCheckConsent_Non200FailsClosed(t *testing.T) {
 	}
 }
 
+// TestCheckConsent_ATrailingSlashInTheAPIURL: the one request goes to the exact
+// path, so no redirect is needed.
+func TestCheckConsent_ATrailingSlashInTheAPIURL(t *testing.T) {
+	for _, slashes := range []string{"", "/", "//"} {
+		paths := []string{}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			_, _ = w.Write([]byte(`{"granted":true}`))
+		}))
+		client, err := New(Config{APIKey: "aa_test_dummy", APIURL: server.URL + slashes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		verdict, err := client.CheckConsent("user_1", CallerClassInAppAI, nil)
+		server.Close()
+		if err != nil || !verdict.Granted {
+			t.Errorf("%q: verdict %+v, error %v", slashes, verdict, err)
+		}
+		if len(paths) != 1 || paths[0] != "/api/v1/consent/check" {
+			t.Errorf("%q: requests %v", slashes, paths)
+		}
+	}
+}
+
 // TestCheckConsent_ARedirectIsNoVerdict: neither the page a redirect points to
 // nor the redirect's own body grants anything.
 func TestCheckConsent_ARedirectIsNoVerdict(t *testing.T) {

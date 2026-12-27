@@ -310,7 +310,8 @@ type VerifyTelemetry struct {
 
 	// ActionSummary is the app-supplied plain-language description of the
 	// action shown to the human on the hosted confirmation page and
-	// committed into the signature. Trimmed and capped at 200 characters.
+	// committed into the signature. Trimmed and cut at 200 UTF-16 code
+	// units (an emoji counts as two).
 	ActionSummary string
 
 	// ActionMoney (1.17.0) is the amount, currency and optional payee of THIS

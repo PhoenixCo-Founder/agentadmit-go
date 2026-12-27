@@ -421,12 +421,11 @@ func decodeVerifyResponse(data []byte) (*TokenInfo, error) {
 	info := envelope.TokenInfo
 	info.Consent = nil
 	if len(envelope.RawConsent) > 0 && string(envelope.RawConsent) != "null" {
-		var verdict ConsentVerdict
-		if err := json.Unmarshal(envelope.RawConsent, &verdict); err == nil {
-			info.Consent = &verdict
+		if verdict, err := decodeConsentVerdict(envelope.RawConsent); err == nil {
+			info.Consent = verdict
 		}
-		// On unmarshal failure the malformed consent block is dropped and
-		// verification proceeds without a verdict.
+		// A malformed consent block, or one that states no true or false, is
+		// dropped and verification proceeds without a verdict.
 	}
 	info.Presence = nil
 	if len(envelope.RawPresence) > 0 && string(envelope.RawPresence) != "null" {

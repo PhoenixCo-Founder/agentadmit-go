@@ -61,17 +61,21 @@ func (c *Client) CheckConsentContext(ctx context.Context, appUserID, callerClass
 	if status < 200 || status > 299 {
 		return nil, newAPIError(status, respBytes)
 	}
-	var verdict ConsentVerdict
-	if err := json.Unmarshal(respBytes, &verdict); err != nil {
-		return nil, fmt.Errorf("agentadmit: decode consent verdict: %w", err)
-	}
-	// Only a stated true or false is a verdict (1.17.0); anything else is no
-	// answer, and the caller of this function fails closed on the error.
+	return decodeConsentVerdict(respBytes)
+}
+
+// decodeConsentVerdict reads a verdict. Only a stated true or false is one
+// (1.17.0); anything else is no answer.
+func decodeConsentVerdict(data []byte) (*ConsentVerdict, error) {
 	var stated struct {
 		Granted *bool `json:"granted"`
 	}
-	if err := json.Unmarshal(respBytes, &stated); err != nil || stated.Granted == nil {
-		return nil, fmt.Errorf("agentadmit: the Consent Ledger answered without a verdict")
+	var verdict ConsentVerdict
+	if err := json.Unmarshal(data, &verdict); err != nil {
+		return nil, fmt.Errorf("agentadmit: decode consent verdict: %w", err)
+	}
+	if err := json.Unmarshal(data, &stated); err != nil || stated.Granted == nil {
+		return nil, fmt.Errorf("agentadmit: the consent answer states no verdict")
 	}
 	return &verdict, nil
 }
