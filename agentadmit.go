@@ -437,9 +437,12 @@ func decodeVerifyResponse(data []byte) (*TokenInfo, error) {
 	if len(envelope.RawConsent) > 0 && string(envelope.RawConsent) != "null" {
 		if verdict, err := decodeConsentVerdict(envelope.RawConsent); err == nil {
 			info.Consent = verdict
+		} else if refusesConsent(envelope.RawConsent) {
+			info.Consent = &ConsentVerdict{CallerClass: CallerClassExternalAgent}
 		}
 		// A malformed consent block, or one that states no true or false, is
-		// dropped and verification proceeds without a verdict.
+		// dropped and verification proceeds without a verdict. An explicit
+		// refusal stands, whatever else in the block is malformed.
 	}
 	info.Presence = nil
 	if len(envelope.RawPresence) > 0 && string(envelope.RawPresence) != "null" {
@@ -846,12 +849,12 @@ func (c *Client) reusedCall(ctx context.Context, body verifyRequest) *TokenInfo 
 }
 
 // holdToFront holds a gate's own verify answer against the consent gate in
-// front of it. The call ends when the answer names another data owner, whose
-// consent nobody asked for, or refuses consent. On the same request info keeps
+// front of it. The call ends when the answer names another data owner (a user
+// of one app is not that of another), whose consent nobody asked for, or refuses consent. On the same request info keeps
 // the verdict that gate went by, which may be a scope group's from the Ledger.
 func holdToFront(ctx context.Context, front *gate.Call, info *TokenInfo) error {
 	settled, _ := front.Info().(*TokenInfo)
-	if settled == nil || settled.UserID != info.UserID {
+	if settled == nil || settled.UserID != info.UserID || settled.AppID != info.AppID {
 		return newError(ErrCodeInvalidToken, "two verify answers for this call name different users", nil)
 	}
 	if info.Consent != nil && !info.Consent.Granted {

@@ -545,6 +545,8 @@ func TestAGateBehindEndsTheCallBeforeAScopeAnswer(t *testing.T) {
 		"another owner without the scope": {fmt.Sprintf(later, "u2", "", ""), 401},
 		"a refusal":                       {fmt.Sprintf(later, "u1", all, no), 403},
 		"a refusal without the scope":     {fmt.Sprintf(later, "u1", "", no), 403},
+		"a refusal with a malformed rest": {fmt.Sprintf(later, "u1", all, `,"consent":{"granted":false,"source":42}`), 403},
+		"the same user of another app":    {strings.Replace(fmt.Sprintf(later, "u1", all, ""), `"app_id":"a"`, `"app_id":"b"`, 1), 401},
 	} {
 		for _, inner := range []gateSpec{scopeGate("delete:x"), agentOnly, scopeGate(scope, "delete:x")} {
 			t.Run(name, func(t *testing.T) {
@@ -657,7 +659,8 @@ func TestANamedGroupIsAskedFor(t *testing.T) {
 		inline, own string
 		status      int
 		asked       int
-	}{{yes, yes, 200, 1}, {yes, no, 403, 1}, {yes, "", 503, 1}, {yes, "null", 503, 1}, {yes, "{}", 503, 1}, {yes, `{"granted":null}`, 503, 1}, {yes, `[]`, 503, 1}, {no, yes, 403, 0}, {"", yes, 200, 1}, {"", no, 403, 1}} {
+	}{{yes, yes, 200, 1}, {yes, no, 403, 1}, {yes, "", 503, 1}, {yes, "null", 503, 1}, {yes, "{}", 503, 1}, {yes, `{"granted":null}`, 503, 1}, {yes, `[]`, 503, 1}, {no, yes, 403, 0}, {"", yes, 200, 1}, {"", no, 403, 1},
+		{`{"granted":true,"source":42}`, yes, 200, 1}, {`{"granted":false,"source":42}`, yes, 403, 0}} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
 				h.consent, h.group = tc.inline, tc.own

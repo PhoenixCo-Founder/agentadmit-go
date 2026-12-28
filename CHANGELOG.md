@@ -19,7 +19,7 @@ Versions before 1.17.0 are listed under the repository's tags and releases.
 - A scope middleware behind the consent gate uses its verify answer when it would ask the same for the same request. Before, the call was verified and counted twice. A call that two gates share has one outcome report.
 - A scope middleware behind `CallerConsentMiddleware` that verifies for itself, for the same token, asks for consent before the scope. When its own verify answer refuses consent the call ends with 403 `consent_not_granted`, and when it names another user with 401; before, the call went on. For the same request `TokenInfo.Consent` stays the verdict the consent gate went by.
 - A manual outcome report fails when a success answer does not name the stored row and repeat the outcome; the report may have been stored.
-- A consent check answer without a true or false `granted` is refused.
+- A consent check answer without a true or false `granted` is refused. In a verify answer `granted: false` stands even when the rest of the consent block is malformed.
 - `ClassifyNonAgent` returning anything other than its two classes is still treated as a person, now with one log line that does not print the value.
 - **Only a status that was written is reported.** A net/http handler that returns without writing is no longer reported (before: as 200), nor is a Gin handler that only sets a status (`c.Status(204)`). Write it: `w.WriteHeader(...)`, `c.Writer.WriteHeaderNow()`. This applies to the scope middlewares too.
 - Gin reports after `Abort...` too, Echo also when the handler returns an error (by the status Echo then sends).

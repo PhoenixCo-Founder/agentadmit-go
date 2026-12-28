@@ -64,6 +64,14 @@ func (c *Client) CheckConsentContext(ctx context.Context, appUserID, callerClass
 	return decodeConsentVerdict(respBytes)
 }
 
+// refusesConsent tells whether a block states granted: false.
+func refusesConsent(data []byte) bool {
+	var stated struct {
+		Granted *bool `json:"granted"`
+	}
+	return json.Unmarshal(data, &stated) == nil && stated.Granted != nil && !*stated.Granted
+}
+
 // decodeConsentVerdict reads a verdict. Only a stated true or false is one
 // (1.17.0); anything else is no answer.
 func decodeConsentVerdict(data []byte) (*ConsentVerdict, error) {
