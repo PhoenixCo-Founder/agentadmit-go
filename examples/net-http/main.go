@@ -28,6 +28,11 @@ func main() {
 		log.Fatalf("failed to create AgentAdmit client: %v", err)
 	}
 
+	log.Println("AgentAdmit net/http example listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", newMux(client)))
+}
+
+func newMux(client *agentadmit.Client) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// 2. Protect routes with the AgentAdmit consent gate.
@@ -67,8 +72,7 @@ func main() {
 		client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{RequiredScope: "read:workouts"})(
 			client.RequireAgentMiddleware("read:workouts")(http.HandlerFunc(agentOnly))))
 
-	log.Println("AgentAdmit net/http example listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", mux))
+	return mux
 }
 
 // getWorkouts is a regular HTTP handler. Use agentadmit.TokenFromContext to

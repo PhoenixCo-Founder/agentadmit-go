@@ -244,8 +244,8 @@ func handleToolCall(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
     token, _ := params.Arguments["agentadmit_token"].(string)
 
     // 2. The scope of this tool; a tool without one is refused
-    scope, ok := toolScopes[params.Name] // e.g. "get_workouts": "read:workouts"
-    if !ok {
+    scope := toolScopes[params.Name] // e.g. "get_workouts": "read:workouts"
+    if scope == "" {
         return jsonRPCError(errors.New("unknown tool"))
     }
 
@@ -281,7 +281,7 @@ func handleToolCall(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
 }
 ```
 
-This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also set `RequestDigest`, `ActionSummary` and, on the retry, the agent's `ActionAttestationID` on the telemetry (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
+This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also set `RequestDigest` and `ActionSummary` on the telemetry, give the agent the confirmation of the refusal without running the tool, and set its `action_session_id` as `ActionAttestationID` on the retry (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
 
 Your MCP tool schema should declare `agentadmit_token` as a required parameter so agents know to include it:
 

@@ -28,6 +28,11 @@ func main() {
 		log.Fatalf("failed to create AgentAdmit client: %v", err)
 	}
 
+	log.Println("AgentAdmit Gin example listening on :8080")
+	newRouter(client).Run(":8080")
+}
+
+func newRouter(client *agentadmit.Client) *gin.Engine {
 	r := gin.Default()
 
 	// 2. Put the consent gate on each route: the data owner's consent for
@@ -64,8 +69,7 @@ func main() {
 		agentRoutes.GET("/profile", getAgentProfile)
 	}
 
-	log.Println("AgentAdmit Gin example listening on :8080")
-	r.Run(":8080")
+	return r
 }
 
 func getWorkouts(c *gin.Context) {

@@ -62,7 +62,7 @@ const (
 	ErrMethodNotFound = -32601
 	ErrInvalidParams  = -32602
 	ErrUnauthorized   = -32001 // Custom: no/invalid AgentAdmit token
-	ErrForbidden      = -32002 // Custom: insufficient scopes
+	ErrForbidden      = -32002 // Custom: insufficient scopes, consent switched off, or this call refused
 )
 
 // ---------------------------------------------------------------------------
@@ -404,6 +404,11 @@ func agentAdmitErrorToRPC(id interface{}, err error) JSONRPCResponse {
 	}
 	if agentadmit.IsInsufficientScopes(err) {
 		return errorResponse(id, ErrForbidden, "Token lacks required permissions for this tool. The user needs to grant additional scopes.")
+	}
+	if agentadmit.IsCallRefused(err) {
+		// The token is active; this one call is refused. This example carries
+		// no confirmation, so a confirm-each-time scope ends here.
+		return errorResponse(id, ErrForbidden, "AgentAdmit refused this call. The tool was not run.")
 	}
 	if agentadmit.IsServiceUnavailable(err) {
 		return errorResponse(id, -32603, "AgentAdmit service temporarily unavailable. Please retry.")
