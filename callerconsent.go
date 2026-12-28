@@ -220,7 +220,8 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	}
 
 	// Resolve the consent verdict. decodeVerifyResponse drops a malformed
-	// consent block, so nil covers both absent and malformed.
+	// consent block, so nil covers both absent and malformed; an
+	// explicit refusal is never dropped.
 	//
 	// The inline verdict is the class-wide one: a verify call has no scope
 	// group. An inline refusal stands; after an inline grant a gate with a

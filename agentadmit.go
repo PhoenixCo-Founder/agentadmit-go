@@ -408,7 +408,8 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 // blocks are decoded leniently in a second pass: they are additive
 // metadata, so a type-malformed block must not take down an otherwise
 // valid verify. When a block fails to unmarshal it is dropped and the
-// corresponding field is left nil.
+// corresponding field is left nil. One exception: an explicit consent
+// refusal is kept as a refusal, whatever else in its block is malformed.
 //
 // This does not weaken consent or presence semantics: nil Consent means
 // "no verdict" and nil Presence means "not verified"; gated callers must

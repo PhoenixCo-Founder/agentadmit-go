@@ -4,7 +4,8 @@ package agentadmit
 //
 // Verify path: the consent block in a verify response is additive metadata.
 // A type-malformed consent block must be dropped (Consent = nil) without
-// failing token validation; a well-formed block must still parse. Nil
+// failing token validation, unless it states granted: false, which stands as
+// a refusal; a well-formed block must still parse. Nil
 // Consent means "no verdict" and consent-gated callers fail closed on it.
 //
 // CheckConsent path: fail-closed semantics. Any transport or decode failure
