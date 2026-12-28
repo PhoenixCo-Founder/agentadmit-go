@@ -275,7 +275,23 @@ func (s *MCPServer) handleToolCall(ctx context.Context, req JSONRPCRequest) JSON
 	}
 
 	// -----------------------------------------------------------------------
-	// STEP 4: Token is valid and scoped. Execute the tool.
+	// STEP 4: The data owner's consent for external agents. Without a verdict
+	// on the answer, ask the Consent Ledger; no answer there refuses the call.
+	// -----------------------------------------------------------------------
+	consent := tokenInfo.Consent
+	if consent == nil {
+		consent, err = s.client.CheckConsentContext(ctx, tokenInfo.UserID, agentadmit.CallerClassExternalAgent, nil)
+		if err != nil {
+			log.Printf("AgentAdmit consent check failed for tool %q: %v", params.Name, err)
+			return agentAdmitErrorToRPC(req.ID, err)
+		}
+	}
+	if !consent.Granted {
+		return errorResponse(req.ID, ErrForbidden, "consent_not_granted: the user has switched external agents off")
+	}
+
+	// -----------------------------------------------------------------------
+	// STEP 5: Token is valid, permitted and scoped. Execute the tool.
 	// -----------------------------------------------------------------------
 	log.Printf("Tool %q called by app_id=%s with scopes=%v", params.Name, tokenInfo.AppID, tokenInfo.Scopes)
 

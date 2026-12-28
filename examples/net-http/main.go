@@ -30,12 +30,12 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// 2. Protect routes with AgentAdmit scope middleware.
+	// 2. Protect routes with the AgentAdmit consent gate.
 	//
-	// client.Middleware is a "dual-path" middleware: requests that carry an
-	// AgentAdmit Bearer token are validated and scope-checked; requests with
-	// NO token pass through unchanged so your existing user-auth layer can
-	// handle them.
+	// For a request that carries an AgentAdmit Bearer token the gate decides
+	// the data owner's consent for external agents, then the scope. Requests
+	// with NO token pass through unchanged so your existing user-auth layer
+	// can handle them.
 	//
 	// IMPORTANT: because pass-through requests reach your handler with
 	// tokenInfo == nil, YOU must enforce user authentication for those
@@ -43,35 +43,29 @@ func main() {
 	// runs before or after this one). Never expose data to callers who
 	// present neither an AgentAdmit token nor valid user credentials.
 	//
-	// Correct composition: run your user-auth middleware first, then
-	// client.Middleware. Example (stub shown — replace with your real auth):
-	//
-	//   mux.Handle("/api/workouts",
-	//       requireUserAuth(                       // your app's auth
-	//           client.Middleware("read:workouts")( // then agent check
-	//               http.HandlerFunc(getWorkouts),
-	//           ),
-	//       ),
-	//   )
+	// An auth middleware of your own around the gate must let requests with an
+	// AgentAdmit token through to it.
 	//
 	// The handlers below demonstrate the correct per-handler fallback pattern
 	// (return 401 when tokenInfo is nil).
 	mux.Handle("/api/workouts",
-		client.Middleware("read:workouts")(http.HandlerFunc(getWorkouts)))
+		client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{RequiredScope: "read:workouts"})(http.HandlerFunc(getWorkouts)))
 
 	mux.Handle("/api/workouts/create",
-		client.Middleware("create:workouts")(http.HandlerFunc(createWorkout)))
+		client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{RequiredScope: "create:workouts"})(http.HandlerFunc(createWorkout)))
 
 	// /api/meals uses the same dual-path pattern. The getMeals handler checks
 	// for a nil tokenInfo and falls back to your user-auth layer.
 	mux.Handle("/api/meals",
-		client.Middleware("read:meals")(http.HandlerFunc(getMeals)))
+		client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{RequiredScope: "read:meals"})(http.HandlerFunc(getMeals)))
 
 	// 3. (Optional) An endpoint only accessible by AI agents — not regular users.
 	//    RequireAgentMiddleware always demands a valid AgentAdmit token; there
-	//    is no unauthenticated pass-through path.
+	//    is no unauthenticated pass-through path. It does not read consent, so
+	//    the gate stands in front; naming the same scope, they share one verify.
 	mux.Handle("/api/agent-only",
-		client.RequireAgentMiddleware("read:workouts")(http.HandlerFunc(agentOnly)))
+		client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{RequiredScope: "read:workouts"})(
+			client.RequireAgentMiddleware("read:workouts")(http.HandlerFunc(agentOnly))))
 
 	log.Println("AgentAdmit net/http example listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", mux))

@@ -117,7 +117,7 @@ func (c *Client) ReportOutcome(ctx context.Context, auditRowID string, outcome O
 		err = json.Unmarshal(receipt, &out)
 	}
 	// The hosted service names the row it stored and repeats the outcome.
-	if err != nil || out.OutcomeRowID == "" || out.Outcome != outcome {
+	if err != nil || strings.TrimSpace(out.OutcomeRowID) == "" || out.Outcome != outcome {
 		return nil, newError(ErrCodeServiceUnavailable, fmt.Sprintf("outcome report returned %d with an unreadable receipt; it may have been stored", resp.StatusCode), err)
 	}
 	return &out, nil

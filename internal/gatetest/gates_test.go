@@ -465,7 +465,7 @@ func TestACanceledCallIsNotReportedAfterItsRequestWasReplaced(t *testing.T) {
 }
 
 func TestAnUnreadableReceiptIsAFailedReport(t *testing.T) {
-	for _, body := range []string{"", `{"outcome_row_id":"o`, "<html>", "null", `[]`, "{}", `{"error":"not stored"}`, `{"outcome_row_id":"o1"}`, `{"outcome":"executed"}`,
+	for _, body := range []string{"", `{"outcome_row_id":"o`, "<html>", "null", `[]`, "{}", `{"error":"not stored"}`, `{"outcome_row_id":"o1"}`, `{"outcome_row_id":"  ","outcome":"executed"}`, `{"outcome":"executed"}`,
 		`{"outcome_row_id":"o1","outcome":"failed"}`, `{"outcome_row_id":"o1","outcome":"executed"}<html>`, `{"outcome_row_id":"o1","outcome":"executed","chain_seq":"x"}`} {
 		h, c := newHosted(t)
 		h.receipt = body
@@ -839,6 +839,14 @@ func TestAnUnknownClassIsAPersonAndLoggedOnce(t *testing.T) {
 		if got := h.logged(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "ClassifyNonAgent") || strings.Contains(got, "robot") {
 			t.Errorf("log: %q", got)
 		}
+	})
+}
+
+func TestARefusalBehindTheReportingGateIsItsFailedCall(t *testing.T) {
+	each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
+		h.refuse = 2
+		want(t, "status", serve(answer(200), agent, consentGate(), scopeGate("delete:x")), 403)
+		want(t, "outcomes", h.reported(), []string{"row-1 failed 4xx"})
 	})
 }
 

@@ -30,32 +30,36 @@ func main() {
 
 	r := gin.Default()
 
-	// 2. Apply AgentAdmit middleware per route.
+	// 2. Put the consent gate on each route: the data owner's consent for
+	//    external agents, then the scope.
 	//    Requests without a Bearer token pass through to your existing auth.
 	//    Requests with a valid AgentAdmit token have TokenInfo stored in context.
 	r.GET("/api/workouts",
-		aggin.Middleware(client, "read:workouts"),
+		aggin.CallerConsent(client, agentadmit.CallerConsentOptions{RequiredScope: "read:workouts"}),
 		getWorkouts,
 	)
 
 	r.POST("/api/workouts",
-		aggin.Middleware(client, "create:workouts"),
+		aggin.CallerConsent(client, agentadmit.CallerConsentOptions{RequiredScope: "create:workouts"}),
 		createWorkout,
 	)
 
 	r.GET("/api/meals",
-		aggin.Middleware(client, "read:meals"),
+		aggin.CallerConsent(client, agentadmit.CallerConsentOptions{RequiredScope: "read:meals"}),
 		getMeals,
 	)
 
 	r.GET("/api/analytics",
-		aggin.Middleware(client, "read:analytics"),
+		aggin.CallerConsent(client, agentadmit.CallerConsentOptions{RequiredScope: "read:analytics"}),
 		getAnalytics,
 	)
 
 	// 3. Route group with shared AgentAdmit middleware.
-	//    All routes in this group require a valid token.
-	agentRoutes := r.Group("/agent", aggin.RequireAgent(client))
+	//    All routes in this group require a valid token and the owner's consent.
+	agentRoutes := r.Group("/agent",
+		aggin.CallerConsent(client, agentadmit.CallerConsentOptions{}),
+		aggin.RequireAgent(client),
+	)
 	{
 		agentRoutes.GET("/profile", getAgentProfile)
 	}

@@ -2,7 +2,7 @@
 
 Versions before 1.17.0 are listed under the repository's tags and releases.
 
-## Unreleased (1.17.0)
+## 1.17.0 (2026-12)
 
 ### Added
 
@@ -19,12 +19,12 @@ Versions before 1.17.0 are listed under the repository's tags and releases.
 - A scope middleware behind the consent gate uses its verify answer when it would ask the same for the same request. Before, the call was verified and counted twice. A call that two gates share has one outcome report.
 - A manual outcome report fails when a success answer does not name the stored row and repeat the outcome; the report may have been stored.
 - A consent check answer without a true or false `granted` is refused.
-- `ClassifyNonAgent` returning an unknown value is still treated as a person, now with one log line that does not print the value.
+- `ClassifyNonAgent` returning a value that is no caller class is still treated as a person, now with one log line that does not print the value.
 - **Only a status that was written is reported.** A net/http handler that returns without writing is no longer reported (before: as 200), nor is a Gin handler that only sets a status (`c.Status(204)`). Write it: `w.WriteHeader(...)`, `c.Writer.WriteHeaderNow()`. This applies to the scope middlewares too.
 - Gin reports after `Abort...` too, Echo also when the handler returns an error (by the status Echo then sends).
 - Verify calls, consent checks and outcome reports follow no redirect. A configured address has to be the final one.
-- The action summary is cut at 200 UTF-16 code units (it was 200 runes), between characters.
-- README: the first example uses the consent gate.
+- The action summary is cut at 200 UTF-16 code units (it was 200 runes) and never splits a surrogate pair.
+- README and `examples/`: every route that serves a user's data uses the consent gate.
 
 ### Fixed
 
