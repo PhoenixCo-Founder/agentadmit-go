@@ -16,28 +16,101 @@ go get github.com/PhoenixCo-Founder/agentadmit-go
 ## Quickstart
 
 ```go
-import "github.com/PhoenixCo-Founder/agentadmit-go"
+package main
 
-client, _ := agentadmit.New(agentadmit.Config{
-    APIKey: os.Getenv("AGENTADMIT_API_KEY"),
-})
+import (
+    "encoding/json"
+    "log"
+    "net/http"
+    "os"
 
-// Validate a token and enforce required scopes
-info, err := client.Validate(token, []string{"read:workouts"})
-if err != nil {
-    // see error handling below
+    "github.com/PhoenixCo-Founder/agentadmit-go"
+)
+
+func main() {
+    client, err := agentadmit.New(agentadmit.Config{
+        APIKey: os.Getenv("AGENTADMIT_API_KEY"),
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    log.Fatal(http.ListenAndServe(":8080", routes(client)))
 }
-// info.AppID, info.Scopes, info.ExpiresAt
+
+func routes(client *agentadmit.Client) http.Handler {
+    mux := http.NewServeMux()
+
+    // Agents: the data owner's consent for external agents, then the scope.
+    // People: passed through, so your own sign-in check decides.
+    mux.Handle("GET /api/orders",
+        client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{
+            RequiredScope: "read:orders",
+        })(http.HandlerFunc(getOrders)))
+
+    // A route that changes something: also report how an agent's call ended.
+    mux.Handle("POST /api/orders",
+        client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{
+            RequiredScope: "create:orders",
+            ReportOutcome: true,
+        })(http.HandlerFunc(createOrder)))
+
+    return mux
+}
+
+// Whose records: the user in the agent's token, or your own signed-in user.
+func ownerID(r *http.Request) string {
+    if agent := agentadmit.TokenFromContext(r.Context()); agent != nil {
+        return agent.UserID
+    }
+    return signedInUserID(r) // "" if not signed in
+}
+
+func getOrders(w http.ResponseWriter, r *http.Request) {
+    owner := ownerID(r)
+    if owner == "" {
+        http.Error(w, "not signed in", http.StatusUnauthorized)
+        return
+    }
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(ordersFor(owner))
+}
+
+func createOrder(w http.ResponseWriter, r *http.Request) {
+    owner := ownerID(r)
+    if owner == "" {
+        http.Error(w, "not signed in", http.StatusUnauthorized)
+        return
+    }
+    if err := storeOrder(owner, r.Body); err != nil {
+        http.Error(w, "order not stored", http.StatusInternalServerError)
+        return
+    }
+    w.WriteHeader(http.StatusCreated) // an answer that is written is reported
+}
+```
+
+`CallerConsentMiddleware` is the gate for a route an agent may call; Gin and Echo have the same gate (see [Checking User Consent](#checking-user-consent)). `client.Middleware` checks the scope only: it does not read whether the data owner allows external agents, so do not use it alone on a route that serves a user's data. The gate does not sign people in; your handler does. `ReportOutcome` on the gate is new in 1.17.0 (see [Outcome Reporting](#outcome-reporting)).
+
+To check a token yourself, call `Validate`; it checks the token and the scopes, and the consent verdict is on `info.Consent` for you to read:
+
+```go
+info, err := client.Validate(token, []string{"read:orders"})
+if err != nil {
+    // see Error Handling below
+}
+// info.UserID, info.Scopes, info.Consent, info.AuditRowID
 ```
 
 ## How It Works
 
 1. **User approves the grant on the AgentAdmit hosted consent page**, opened from your app's Agent Access page (your backend creates the consent session)
-2. **User gives the token to their AI agent** - the token goes to the human, not the agent. No automated delivery = no prompt injection surface.
+2. **User gives the token to their AI agent** - it does not travel through an automated channel such as a redirect or a webhook, where an injected prompt could intercept it.
 3. **Agent presents the token** on each API request via `Authorization: Bearer ag_at_...`
 4. **Your backend validates via AgentAdmit** - one SDK call enforces scopes, logs the request, and keeps access revocable
 
 ## net/http Middleware
+
+The middlewares in this section, and the Gin and Echo ones below, check the scope only. On a route that serves a user's data use the consent gate of the [Quickstart](#quickstart), alone or in front of them.
 
 ```go
 import "github.com/PhoenixCo-Founder/agentadmit-go"
@@ -217,8 +290,11 @@ client, err := agentadmit.New(agentadmit.Config{
     APIKey:    "aa_test_...",               // Required. From agentadmit.com.
     VerifyURL: "https://api.agentadmit.com/api/v1/verify", // Optional. Default shown.
     Timeout:   5 * time.Second,             // Optional. Default: 5s.
+    ErrorLog:  log.Default(),               // Optional (1.17.0). Default: the log package's standard logger.
 })
 ```
+
+`ErrorLog` gets one line when an outcome report that was sent in the background fails, and one when `ClassifyNonAgent` returns an unknown value. If you set `VerifyURL` or `APIURL`, give the final `https://` address: since 1.17.0 the client follows no redirect on a verify call, a consent check or an outcome report.
 
 ## Checking User Consent
 
@@ -232,6 +308,8 @@ if err == nil && info.Consent != nil && !info.Consent.Granted {
     // the data owner has switched external agents off: return your own 403
 }
 ```
+
+A nil verdict is no grant: ask `CheckConsent` with `agentadmit.CallerClassExternalAgent` then, or let the gate below do it.
 
 **Human sessions and in-app AI** never hold AgentAdmit tokens, so ask directly:
 
@@ -264,7 +342,15 @@ mux.Handle("/api/records",
 // on the agent path, agentadmit.ConsentVerdictFromContext(ctx) on ledger-gated paths.
 ```
 
-External agents are checked via hosted introspection — the consent verdict is evaluated **before** the scope check (a caller whose class the owner denied learns nothing about scope state or step-up), and an absent verdict is resolved through the Consent Ledger, fail-closed. In-app AI goes through the Consent Ledger (fail closed); the human path defers to your own permission model unless `GateHuman` is set. It is a consent gate, not an authenticator, so mount it after your own authentication.
+In-app AI goes through the Consent Ledger and is refused when that gives no clear answer; the human path defers to your own permission model unless `GateHuman` is set. For an agent the data owner is the user in its token (`TokenInfo.UserID`), not the id in the address: check in your handler that the two agree. It is a consent gate, not an authenticator, so mount it after your own authentication.
+
+What the gate does with an agent's call:
+
+- **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
+- **One verify call.** Since 1.17.0, a scope middleware behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, when it sends a summary, a body digest or money, or when a middleware between the two hands on another request (cloned headers, a replaced body or URL). Each successful verify counts toward the daily limit on calls the user set.
+- **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `ScopeGroup` set, since 1.17.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
+- **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
+- **Your own classifier.** `ClassifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 1.17.0 logged once as an error, without the value.
 
 **Gin and Echo:** the same middleware is available as framework-native adapters wrapping the identical core logic — `aggin.CallerConsent(client, opts)` (a `gin.HandlerFunc`) and `agecho.CallerConsent(client, opts)` (an `echo.MiddlewareFunc`). On permitted requests the caller class and verdict ride the request context and `GetTokenInfo` works as usual:
 
@@ -542,8 +628,8 @@ it as that confirmation instead of asking the human twice.
 
 ### Confirm each time: amount, currency and payee
 
-When a confirm-each-time call moves money, give the SDK the amount, its
-currency and the payee with `ActionMoney`, next to `ActionSummary`. The SDK
+Since 1.17.0. When a confirm-each-time call moves money, give the SDK the amount,
+its currency and the payee with `ActionMoney`, next to `ActionSummary`. The SDK
 sends them as `action_amount`, `action_currency` and `action_payee` on the
 verify call. The hosted page shows them in a block of their own above your
 summary, under the caption "Amount and payee as reported by {your app}.", and
@@ -582,11 +668,14 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
   `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
   `Payee` is a pointer: leave it nil when there is no payee. The App Owner
   Guide ("Amount, currency and payee") has the full rules.
-- A value in another form is refused by the hosted service with HTTP 400
-  `invalid_fields`. `Validate*` returns `*agentadmit.ActionFieldsRejectedError`
+- A value in another form is refused by the hosted service with HTTP 400,
+  `error` `invalid_request` and an `invalid_fields` list. `Validate*` returns `*agentadmit.ActionFieldsRejectedError`
   (`InvalidFields`, `Description`), and every middleware answers the agent with
   HTTP 500 `server_error` naming the field: it is your app's value, not the
-  agent's token.
+  agent's token. When the values come from the agent's request, check them in a
+  middleware in front of the gate and answer your own 400 there: the gate runs
+  before your handler's validation, so a badly written amount would otherwise
+  end as that 500.
 - Return `(nil, nil)` for an action without money. A returned error, a panic,
   an empty `Amount` or `Currency`, a value that is not valid UTF-8, or a body
   the SDK could not read fails the call with `*agentadmit.ActionMoneyOptionError`
@@ -596,8 +685,10 @@ pay := client.MiddlewareWithOptions(agentadmit.ScopeOptions{
   function's error is on the error's `Cause`.
 - `ActionMoney` also reads the request body once (restored for your handler)
   and sends its `sha256:` digest, as `ActionSummary` does. Each callback gets
-  its own copy of the body and of the request, so nothing a callback does to
-  them changes the digest or what your handler reads. Your function is called
+  its own copy of the body bytes and its own request to read them from, so
+  nothing a callback does to those changes the digest or what your handler
+  reads. The copy of the request shares its context values and a multipart form
+  that was parsed earlier with the original: treat those as read-only. Your function is called
   once per call, and the same values go out on every rate-limit retry.
 - On a route with `ActionSummary` or `ActionMoney` the SDK reads the body
   before the agent's token is checked (its digest goes on the verify call), so
@@ -800,24 +891,52 @@ Full integration guide: https://agentadmit.com/docs/app-owner-guide
 
 ## Outcome Reporting
 
-Successful verify responses can include `AuditRowID`. Use it to append what your app reported happened after the guarded handler ran:
+Report the calls that change something: a payment, a write, a delete. A read needs no report. The report says what your app says happened; it is not proof that the action happened.
+
+- `executed`: the change is stored.
+- `failed`: the change did not happen.
+- `unknown`: your app cannot tell, for example because a service you called did not answer in time.
+
+**Let the SDK report.** Off unless you ask for it, per route:
 
 ```go
+client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{
+    RequiredScope: "create:orders",
+    ReportOutcome: true,
+})
+```
+
+The option is on the consent gate since 1.17.0 (net/http, Gin and Echo), and on the scope middlewares as `ScopeOptions{ReportOutcome: true}`. The report goes out in the background and never changes the response. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 1.17.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 1.17.0 on differ). Nothing is reported for a person, for in-app AI, for a call a gate refused, or when the caller left before the end. A call that two gates share has one report. A failed report is one line in `Config.ErrorLog` (before 1.17.0 it was silent).
+
+**Write the status you mean.** Since 1.17.0 only a status that was written is reported, because a middleware further out can still answer with an error when nothing was written:
+
+| Framework | Not reported | Reported |
+|---|---|---|
+| net/http | a handler that returns without writing (before: as 200) | `w.WriteHeader(http.StatusNoContent)`, or a body |
+| Gin | `c.Status(204)` alone (before: reported) | `c.Status(204)` followed by `c.Writer.WriteHeaderNow()`, `c.JSON(...)`, `c.AbortWithStatus(...)` |
+| Echo | a handler that never answers | `c.NoContent(204)`, `c.JSON(...)`, a returned error (by the status Echo then sends) |
+
+**Report by hand** with the audit row id of the verified call:
+
+```go
+// info := agentadmit.TokenFromContext(r.Context()); keep info.AuditRowID with the job.
 statusClass := agentadmit.Status2xx
-report, err := client.ReportOutcome(ctx, tokenInfo.AuditRowID, agentadmit.OutcomeExecuted, &statusClass)
-_ = report
+if _, err := client.ReportOutcome(ctx, auditRowID, agentadmit.OutcomeExecuted, &statusClass); err != nil {
+    log.Printf("outcome report failed: %v", err) // must not change the answer your app gives
+}
 ```
 
-`Outcome` is `OutcomeExecuted`, `OutcomeFailed`, or `OutcomeUnknown`; `StatusClass` is optional and must be `Status1xx` through `Status5xx`. Automatic net/http, Gin, and Echo reporting is opt-in:
+The outcome is `OutcomeExecuted`, `OutcomeFailed` or `OutcomeUnknown`; the status class is optional, `Status1xx` through `Status5xx`.
 
-```go
-mux.Handle("/api/payments", client.MiddlewareWithOptions(
-    agentadmit.ScopeOptions{ReportOutcome: true},
-    "write:payments",
-)(handler))
-```
+Report by hand, and leave the option off, in these cases:
 
-With `ReportOutcome: true`, the SDK reports only after the downstream handler returns and the verify result contains `AuditRowID`. HTTP status `<400` maps to `executed`; status `>=400` maps to `failed`. The SDK does not guess `unknown`, skips canceled or unobservable responses, and reporting failures do not replace your app response. A hosted `already_consumed` replay diagnostic is exposed as `ConsumedReceipt`; it is review data, not authorization to run the action again.
+- **Queued and slow work.** If the route only accepts the job, answer the agent "accepted" and keep the audit row id with the job. Report when the job ends. Never report `executed` for work that is only queued: the first report stands, and a different one for the same call is refused with 409.
+- **A route that can fail after its write is stored.** The option can only say `unknown` for a server error. Your app may know that the change is stored: then report `executed` yourself.
+- **A gate of your own.** If your code calls `Validate` or `ValidateToken` itself, report with `info.AuditRowID`. `client.ReportOutcomeForStatus(info.AuditRowID, status)` (1.17.0) does what the option does: it returns at once and reports by the status.
+
+`ReportOutcome` returns an error when the report fails: log it and go on. Since 1.17.0 a report also fails when the hosted service answers with a success status but does not name the stored row: the report may have been stored then. Sending the same outcome and status class again is safe, because it returns the row that is already there. The SDK sends a report once and does not retry it.
+
+A hosted `already_consumed` replay diagnostic is exposed as `ConsumedReceipt`; it is review data, not authorization to run the action again.
 
 ## Data Collection & Privacy
 
@@ -829,8 +948,8 @@ The AgentAdmit Go SDK runs server-side and does not interact with app stores or 
 - Manages connection lifecycle (create, revoke) via the AgentAdmit hosted service
 
 ### What the SDK does NOT do
-- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body when a route sets `ActionSummary` or `ActionMoney`) and the values your app chooses to give it: the `ActionSummary` text (trimmed and cut to 200 characters) and the `ActionMoney` amount, currency and payee (sent unchanged), both of which can name a person
-- Does not perform passive background telemetry or analytics - network calls occur only during active token validation
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body when a route sets `ActionSummary` or `ActionMoney`) and the values your app chooses to give it: the `ActionSummary` text (trimmed and cut to at most 200 UTF-16 code units, the unit the hosted limit is counted in; many emoji count as two) and the `ActionMoney` amount, currency and payee (sent unchanged), both of which can name a person
+- Does not perform passive background telemetry or analytics - network calls occur only when an agent's token is validated, a consent switch is checked, an outcome is reported, or your own code calls one of the SDK's clients
 - Does not maintain its own persistent storage - all connection state and audit logs are managed by the AgentAdmit hosted service
 
 ### What the AgentAdmit hosted service records
