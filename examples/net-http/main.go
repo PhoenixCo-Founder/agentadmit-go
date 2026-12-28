@@ -79,25 +79,19 @@ func getWorkouts(w http.ResponseWriter, r *http.Request) {
 	// This is nil for regular user requests — handle both paths if needed.
 	tokenInfo := agentadmit.TokenFromContext(r.Context())
 
-	var resp map[string]interface{}
-	if tokenInfo != nil {
-		// Agent request: respond with the agent's view.
-		resp = map[string]interface{}{
-			"source":   "agent_request",
-			"app_id":   tokenInfo.AppID,
-			"scopes":   tokenInfo.Scopes,
-			"workouts": sampleWorkouts(),
-		}
-	} else {
-		// Regular user request: your existing auth handles this.
-		resp = map[string]interface{}{
-			"source":   "user_request",
-			"workouts": sampleWorkouts(),
-		}
+	if tokenInfo == nil {
+		// No AgentAdmit token: check your app's own sign-in here. This stub
+		// has none, so it refuses.
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"app_id":   tokenInfo.AppID,
+		"scopes":   tokenInfo.Scopes,
+		"workouts": sampleWorkouts(),
+	})
 }
 
 func createWorkout(w http.ResponseWriter, r *http.Request) {

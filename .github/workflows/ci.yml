@@ -34,6 +34,10 @@ jobs:
       - name: Test (root + gin + echo)
         run: go test ./...
 
+      - name: Example apps (modules of their own)
+        run: |
+          for d in examples/*/; do (cd "$d" && go vet ./... && go test ./...); done
+
       - name: Consumer-module smoke (import from an empty module)
         run: |
           mkdir /tmp/smoke && cd /tmp/smoke

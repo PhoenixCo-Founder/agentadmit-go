@@ -832,7 +832,7 @@ func TestAnUnknownClassIsAPersonAndLoggedOnce(t *testing.T) {
 		}
 		serve(see, "Bearer session")
 		want(t, "log", h.logged(), "")
-		for _, unknown := range []string{"robot", ""} {
+		for _, unknown := range []string{"robot", "", aa.CallerClassExternalAgent} {
 			want(t, "status", serve(see, "Bearer session", as(unknown)), 200)
 			want(t, "class", class, aa.CallerClassHumanSession)
 		}

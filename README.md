@@ -153,11 +153,15 @@ Access validated token info in your handler:
 
 ```go
 func getWorkouts(w http.ResponseWriter, r *http.Request) {
-    tokenInfo := agentadmit.TokenFromContext(r.Context())
-    if tokenInfo != nil {
-        // Agent request - tokenInfo.AppID, tokenInfo.Scopes
+    owner := signedInUserID(r) // your own sign-in check, "" if not signed in
+    if tokenInfo := agentadmit.TokenFromContext(r.Context()); tokenInfo != nil {
+        owner = tokenInfo.UserID // agent request
     }
-    // Regular user request - your existing auth
+    if owner == "" {
+        http.Error(w, "not signed in", http.StatusUnauthorized)
+        return
+    }
+    json.NewEncoder(w).Encode(workoutsFor(owner))
 }
 ```
 
@@ -176,8 +180,15 @@ client, _ := agentadmit.New(agentadmit.Config{
 
 r := gin.Default()
 r.GET("/api/workouts", aggin.CallerConsent(client, agentadmit.CallerConsentOptions{RequiredScope: "read:workouts"}), func(c *gin.Context) {
-    tokenInfo := aggin.GetTokenInfo(c) // nil for regular user requests
-    c.JSON(200, gin.H{"workouts": getWorkouts()})
+    owner := signedInUserID(c.Request) // your own sign-in check, "" if not signed in
+    if tokenInfo := aggin.GetTokenInfo(c); tokenInfo != nil {
+        owner = tokenInfo.UserID // agent request
+    }
+    if owner == "" {
+        c.JSON(401, gin.H{"error": "not_signed_in"})
+        return
+    }
+    c.JSON(200, gin.H{"workouts": workoutsFor(owner)})
 })
 
 r.Run(":8080")
@@ -200,6 +211,8 @@ client, _ := agentadmit.New(agentadmit.Config{
 })
 
 e := echo.New()
+// getWorkouts reads agecho.GetTokenInfo(c), nil for a person, and checks your own
+// sign-in then, as in the Gin example.
 e.GET("/api/workouts", getWorkouts, agecho.CallerConsent(client, agentadmit.CallerConsentOptions{RequiredScope: "read:workouts"}))
 
 e.Start(":8080")
@@ -230,16 +243,28 @@ func handleToolCall(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
     // 1. Extract the token from the tool arguments
     token, _ := params.Arguments["agentadmit_token"].(string)
 
-    // 2. Validate and enforce scopes
-    tokenInfo, err := client.ValidateContext(ctx, token, []string{"read:workouts"})
-    if err != nil {
-        return jsonRPCError(err) // returns 401 or 403 JSON-RPC error
+    // 2. The scope of this tool; a tool without one is refused
+    scope, ok := toolScopes[params.Name] // e.g. "get_workouts": "read:workouts"
+    if !ok {
+        return jsonRPCError(errors.New("unknown tool"))
     }
 
-    // 3. The data owner's consent for external agents. Without a verdict, ask
-    //    the Consent Ledger; no answer there refuses the call.
+    // 3. Verify, declaring that scope; the hosted service decides consent
+    //    first. A refused call is an error, a confirm-each-time scope included.
+    //    No scope list here: it would be checked before the consent.
+    tokenInfo, err := client.ValidateContextWithTelemetry(ctx, token, nil,
+        &agentadmit.VerifyTelemetry{ScopeUsed: scope, ConsentFirst: true})
+    if err != nil {
+        return jsonRPCError(err)
+    }
+
+    // 4. The data owner's consent for external agents, then the scope. Without
+    //    a verdict, ask the Consent Ledger; no answer there refuses the call.
     consent := tokenInfo.Consent
     if consent == nil {
+        if tokenInfo.UserID == "" {
+            return jsonRPCError(errors.New("consent_unavailable"))
+        }
         if consent, err = client.CheckConsentContext(ctx, tokenInfo.UserID, agentadmit.CallerClassExternalAgent, nil); err != nil {
             return jsonRPCError(err)
         }
@@ -247,11 +272,16 @@ func handleToolCall(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
     if !consent.Granted {
         return jsonRPCError(errors.New("consent_not_granted"))
     }
+    if !slices.Contains(tokenInfo.Scopes, scope) {
+        return jsonRPCError(errors.New("insufficient_scope"))
+    }
 
-    // 4. Execute the tool
+    // 5. Execute the tool
     return executeTool(params.Name, params.Arguments, tokenInfo)
 }
 ```
+
+This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also set `RequestDigest`, `ActionSummary` and, on the retry, the agent's `ActionAttestationID` on the telemetry (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
 
 Your MCP tool schema should declare `agentadmit_token` as a required parameter so agents know to include it:
 
@@ -365,7 +395,7 @@ What the gate does with an agent's call:
 - **One verify call.** Since 1.17.0, a scope middleware behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it enforces another scope, or a scope this gate did not name, when it sends a summary, a body digest or money, or when a middleware between the two hands on another request (cloned headers, a replaced body or URL). Each successful verify counts toward the daily limit on calls the user set.
 - **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `ScopeGroup` set, since 1.17.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
 - **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
-- **Your own classifier.** `ClassifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. `external_agent` for a request without an AgentAdmit token is refused with 401. A value that is none of the three is treated as a person's call, and since 1.17.0 logged once as an error, without the value.
+- **Your own classifier.** `ClassifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer, `external_agent` included, is treated as a person's call, and since 1.17.0 logged once as an error, without the value.
 
 **Gin and Echo:** the same middleware is available as framework-native adapters wrapping the identical core logic — `aggin.CallerConsent(client, opts)` (a `gin.HandlerFunc`) and `agecho.CallerConsent(client, opts)` (an `echo.MiddlewareFunc`). On permitted requests the caller class and verdict ride the request context and `GetTokenInfo` works as usual:
 
@@ -684,6 +714,9 @@ pay := client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{})(client.
 }, "write:payments")(payHandler))
 ```
 
+In these notes "verify" is this middleware's own verify call. The consent gate in
+front has verified the token once before it, without the scope.
+
 - Each value is a string in one accepted form, and the SDK sends it exactly
   as you give it: nothing is trimmed, re-cased, rounded or converted. The
   currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
@@ -933,7 +966,7 @@ client.CallerConsentMiddleware(agentadmit.CallerConsentOptions{
 
 The option is on the consent gate since 1.17.0 (net/http, Gin and Echo), and on the scope middlewares as `ScopeOptions{ReportOutcome: true}`. The report goes out in the background and never changes the response. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 1.17.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 1.17.0 on differ). Nothing is reported for a person, for in-app AI, or when the caller left before the end, and nothing when the verify answer named no audit row. A failed report is one line in `Config.ErrorLog` (before 1.17.0 it was silent).
 
-A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Checking User Consent](#checking-user-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported as `failed`. On a route where two gates verify for themselves, turn the option on at the last gate only.
+A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Checking User Consent](#checking-user-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported by the status of that refusal: `failed` for a 403, `unknown` for a 503. On a route where two gates verify for themselves, turn the option on at the last gate only.
 
 **Write the status you mean.** Since 1.17.0 only a status that was written is reported, because a middleware further out can still answer with an error when nothing was written:
 

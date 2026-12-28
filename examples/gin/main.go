@@ -73,19 +73,15 @@ func getWorkouts(c *gin.Context) {
 	// nil means this was a regular user request (no AgentAdmit token).
 	tokenInfo := aggin.GetTokenInfo(c)
 
-	if tokenInfo != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"source":   "agent_request",
-			"app_id":   tokenInfo.AppID,
-			"scopes":   tokenInfo.Scopes,
-			"workouts": sampleWorkouts(),
-		})
+	if tokenInfo == nil {
+		// Check your app's own sign-in here. This stub has none, so it refuses.
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
 
-	// Regular user path — your existing auth would validate the session here.
 	c.JSON(http.StatusOK, gin.H{
-		"source":   "user_request",
+		"app_id":   tokenInfo.AppID,
+		"scopes":   tokenInfo.Scopes,
 		"workouts": sampleWorkouts(),
 	})
 }
@@ -105,6 +101,11 @@ func createWorkout(c *gin.Context) {
 }
 
 func getMeals(c *gin.Context) {
+	if aggin.GetTokenInfo(c) == nil { // your app's own sign-in goes here
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"meals": []gin.H{
 			{"name": "Oatmeal", "calories": 350},
@@ -114,6 +115,11 @@ func getMeals(c *gin.Context) {
 }
 
 func getAnalytics(c *gin.Context) {
+	if aggin.GetTokenInfo(c) == nil { // your app's own sign-in goes here
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"weekly_workouts": 4,
 		"avg_calories":    2100,
