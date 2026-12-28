@@ -255,6 +255,7 @@ func TestReportsTheStatusSentOnce(t *testing.T) {
 					verifies, _ := h.counts()
 					want(t, "verifies", verifies, 1)
 					want(t, "outcomes", h.reported(), []string{"row-1 " + outcome})
+					want(t, "log", h.logged(), "") // its receipt was read
 				})
 			})
 		}
