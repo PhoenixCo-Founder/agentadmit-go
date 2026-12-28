@@ -16,6 +16,8 @@ import (
 type Call struct {
 	// Owner is the client that made the call.
 	Owner any
+	// Token is the access token the call came with.
+	Token string
 	// Key is everything the verify call declared; AnyScopeKey is the same
 	// without the scope, for a gate that only asks who is calling.
 	Key, AnyScopeKey string
@@ -98,6 +100,20 @@ func Reusable(ctx context.Context) *Call {
 		return nil
 	}
 	return call
+}
+
+// Front returns the live call the consent gate let through for this token,
+// when a gate behind it is the one asking; else nil. Unlike Reusable it does
+// not ask for the same request: it answers nothing, it only makes that gate's
+// own verify call stricter.
+func Front(ctx context.Context, token string) *Call {
+	if _, asking := ctx.Value(reuseKey{}).(Request); !asking {
+		return nil
+	}
+	if call := live(ctx); call != nil && call.Token == token {
+		return call
+	}
+	return nil
 }
 
 // ClaimReport tells a gate that wants to report owner's row whether it is the

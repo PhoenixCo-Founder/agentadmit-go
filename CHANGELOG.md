@@ -17,6 +17,7 @@ Versions before 1.17.0 are listed under the repository's tags and releases.
 - **Automatic outcome reports: a response status of 500 to 599 is reported as `unknown`** (before: `failed`); 400 to 499 stays `failed`. A server error does not say whether the change was stored. Rows written from this version on differ from earlier ones.
 - **`CallerConsentMiddleware` with `ScopeGroup` asks the Consent Ledger for that group** after a verify answer that permits external agents as a whole (one more hosted call, counted like any consent check). Before, a group the user had switched off could be served.
 - A scope middleware behind the consent gate uses its verify answer when it would ask the same for the same request. Before, the call was verified and counted twice. A call that two gates share has one outcome report.
+- A scope middleware behind `CallerConsentMiddleware` that verifies for itself, for the same token, asks for consent before the scope. When its own verify answer refuses consent the call ends with 403 `consent_not_granted`, and when it names another user with 401; before, the call went on. For the same request `TokenInfo.Consent` stays the verdict the consent gate went by.
 - A manual outcome report fails when a success answer does not name the stored row and repeat the outcome; the report may have been stored.
 - A consent check answer without a true or false `granted` is refused.
 - `ClassifyNonAgent` returning anything other than its two classes is still treated as a person, now with one log line that does not print the value.

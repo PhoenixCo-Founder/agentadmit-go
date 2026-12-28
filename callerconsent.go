@@ -270,6 +270,7 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	kept := info.clone()
 	call := &gate.Call{
 		Owner:      c,
+		Token:      token,
 		Request:    gate.RequestOf(r),
 		AuditRowID: info.AuditRowID,
 		Info:       func() any { return kept.clone() },

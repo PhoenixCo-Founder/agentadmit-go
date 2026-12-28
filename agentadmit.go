@@ -225,6 +225,12 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		}
 		return info, nil
 	}
+	// A gate's own verify call behind a consent gate asks for consent before
+	// the scope too, as that gate did (1.17.0).
+	front := gate.Front(ctx, token)
+	if front != nil {
+		reqBody.ConsentFirst = true
+	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, newError(ErrCodeConfig, "failed to marshal verify request", err)
@@ -368,6 +374,13 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 				return nil, &ConfirmationDeclinedError{AgentAdmitError: denial}
 			}
 			return nil, denial
+		}
+
+		// Before any scope answer: a refused agent learns nothing about scopes.
+		if front != nil {
+			if err := holdToFront(ctx, front, info); err != nil {
+				return nil, err
+			}
 		}
 
 		// Scope enforcement (AgentAdmit also enforces server-side, but this gives
@@ -830,6 +843,27 @@ func (c *Client) reusedCall(ctx context.Context, body verifyRequest) *TokenInfo 
 	}
 	info, _ := call.Info().(*TokenInfo)
 	return info
+}
+
+// holdToFront holds a gate's own verify answer against the consent gate in
+// front of it. The call ends when the answer names another data owner, whose
+// consent nobody asked for, or refuses consent. On the same request info keeps
+// the verdict that gate went by, which may be a scope group's from the Ledger.
+func holdToFront(ctx context.Context, front *gate.Call, info *TokenInfo) error {
+	settled, _ := front.Info().(*TokenInfo)
+	if settled == nil || settled.UserID != info.UserID {
+		return newError(ErrCodeInvalidToken, "two verify answers for this call name different users", nil)
+	}
+	if info.Consent != nil && !info.Consent.Granted {
+		refused := newError(ErrCodeCallRefused, "consent not granted", nil)
+		refused.VerifyError = verifyErrorConsentNotGranted
+		refused.ErrorDescription = "The data owner has not enabled external agent access."
+		return refused
+	}
+	if gate.Reusable(ctx) == front {
+		info.Consent = settled.Consent
+	}
+	return nil
 }
 
 func clonePtr[T any](p *T) *T {

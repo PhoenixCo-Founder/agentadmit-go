@@ -266,6 +266,10 @@ func insufficientScopeBody(aaErr *AgentAdmitError) []byte {
 	return b
 }
 
+// verifyErrorConsentNotGranted is the refusal of a gate whose own verify
+// answer, behind a consent gate, says the data owner refuses external agents.
+const verifyErrorConsentNotGranted = "consent_not_granted"
+
 // CallRefusedPayload builds the 403 response body for an active-response
 // refusal (Code == ErrCodeCallRefused). For a bound_exceeded refusal the
 // hosted error_description/bound/renewal fields are passed through verbatim;
@@ -282,6 +286,9 @@ func CallRefusedPayload(aaErr *AgentAdmitError) map[string]interface{} {
 		code = string(ErrCodeCallRefused)
 	}
 	payload := map[string]interface{}{"error": code}
+	if code == verifyErrorConsentNotGranted {
+		payload["caller_class"] = CallerClassExternalAgent
+	}
 	if aaErr.ErrorDescription != "" {
 		payload["error_description"] = aaErr.ErrorDescription
 	}

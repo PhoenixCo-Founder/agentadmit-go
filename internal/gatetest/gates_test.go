@@ -52,7 +52,8 @@ type hosted struct {
 	verifies []map[string]any
 	checks   []map[string]any
 	outcomes []string
-	refuse   int // the verify call the service refuses, by number
+	refuse   int    // the verify call the service refuses, by number
+	then     string // the whole verify answer from the second call on, "" for the usual one
 	log      bytes.Buffer
 }
 
@@ -86,6 +87,10 @@ func newHosted(t *testing.T) (*hosted, *aa.Client) {
 			h.verifies = append(h.verifies, body)
 			if h.refuse == len(h.verifies) {
 				io.WriteString(w, `{"active":true,"error":"insufficient_scope"}`)
+				return
+			}
+			if h.then != "" && len(h.verifies) > 1 {
+				io.WriteString(w, h.then)
 				return
 			}
 			consent := ""
@@ -513,6 +518,115 @@ func TestAChangedTokenIsVerifiedByEveryGate(t *testing.T) {
 		verifies, _ := h.counts()
 		want(t, "verifies", verifies, 2)
 	}
+}
+
+const later = `{"active":true,"user_id":"%s","connection_id":"c1","app_id":"a","scopes":[%s],"audit_row_id":"row-2"%s}`
+
+// firsts returns consent_first of every verify call.
+func (h *hosted) firsts() []any {
+	h.Lock()
+	defer h.Unlock()
+	got := []any{}
+	for _, v := range h.verifies {
+		got = append(got, v["consent_first"])
+	}
+	return got
+}
+
+func TestAGateBehindEndsTheCallBeforeAScopeAnswer(t *testing.T) {
+	all, no := `"write:x","delete:x"`, `,"consent":{"granted":false,"source":"late"}`
+	agentOnly := scopeGate("delete:x")
+	agentOnly.agentOnly = true
+	for name, tc := range map[string]struct {
+		then   string
+		status int
+	}{
+		"another owner":                   {fmt.Sprintf(later, "u2", all, ""), 401},
+		"another owner without the scope": {fmt.Sprintf(later, "u2", "", ""), 401},
+		"a refusal":                       {fmt.Sprintf(later, "u1", all, no), 403},
+		"a refusal without the scope":     {fmt.Sprintf(later, "u1", "", no), 403},
+	} {
+		for _, inner := range []gateSpec{scopeGate("delete:x"), agentOnly, scopeGate(scope, "delete:x")} {
+			t.Run(name, func(t *testing.T) {
+				for _, k := range kits {
+					h, c := newHosted(t)
+					h.then = tc.then
+					ran := false
+					w := httptest.NewRecorder()
+					r := httptest.NewRequest("POST", "/x", nil)
+					r.Header.Set("Authorization", agent)
+					k.serve(c, []gateSpec{consentGate(quiet, group("g")), inner}, func(v view) error { ran = true; return nil }, w, r)
+					body := w.Body.String()
+					want(t, k.name+" status", w.Code, tc.status)
+					want(t, k.name+" ran", ran, false)
+					want(t, k.name+" consent_first", h.firsts(), []any{true, true})
+					if strings.Contains(body, "scope") {
+						t.Errorf("%s tells about scopes: %s", k.name, body)
+					}
+					if tc.status == 403 && (!strings.Contains(body, `"error":"consent_not_granted"`) || !strings.Contains(body, `"caller_class":"external_agent"`)) {
+						t.Errorf("%s: %s", k.name, body)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestAGateBehindKeepsTheGroupsVerdict(t *testing.T) {
+	each(t, func(t *testing.T, h *hosted, _ *aa.Client, serve func(handler, string, ...gateSpec) int) {
+		for _, consent := range []string{"", `,"consent":{"granted":true,"source":"late"}`} {
+			h.verifies = nil
+			h.then = fmt.Sprintf(later, "u1", `"write:x","delete:x"`, consent)
+			got := ""
+			want(t, "status", serve(func(v view) error {
+				got = v.info.Consent.Source + " " + v.info.AuditRowID + " " + aa.CallerClassFromContext(v.ctx)
+				v.write(200)
+				return nil
+			}, agent, consentGate(quiet, group("g")), scopeGate("delete:x")), 200)
+			want(t, "read", got, "scope_setting row-2 external_agent")
+		}
+	})
+}
+
+// Another request inside the handler, with the same token: held to the
+// consent, but the verdict it reads is its own.
+func TestAnotherRequestBehindTheGateIsHeldToConsentToo(t *testing.T) {
+	for _, tc := range []struct {
+		consent string
+		want    string
+	}{{`,"consent":{"granted":true,"source":"late"}`, "late"}, {`,"consent":{"granted":false,"source":"late"}`, ""}} {
+		h, c := newHosted(t)
+		h.then = fmt.Sprintf(later, "u1", `"write:x"`, tc.consent)
+		got := ""
+		inner := c.Middleware(scope)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			got = aa.TokenFromContext(r.Context()).Consent.Source
+		}))
+		r := httptest.NewRequest("POST", "/x", nil)
+		r.Header.Set("Authorization", agent)
+		c.CallerConsentMiddleware(*consentGate(quiet, group("g")).consent)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			inner.ServeHTTP(httptest.NewRecorder(), r.Clone(r.Context()))
+		})).ServeHTTP(httptest.NewRecorder(), r)
+		want(t, "verdict read", got, tc.want)
+		want(t, "consent_first", h.firsts(), []any{true, true})
+	}
+}
+
+func TestWithoutAConsentGateForTheTokenNothingChanges(t *testing.T) {
+	h, c := newHosted(t)
+	h.then = fmt.Sprintf(later, "u2", `"write:x"`, `,"consent":{"granted":false,"source":"late"}`)
+	ran := 0
+	inner := c.Middleware(scope)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { ran++ }))
+	r := httptest.NewRequest("POST", "/x", nil)
+	r.Header.Set("Authorization", agent)
+	c.CallerConsentMiddleware(*consentGate(quiet).consent)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := c.ValidateContextWithTelemetry(r.Context(), "ag_at_x", nil, nil)
+		want(t, "the handler's own verify", err, nil)
+		r.Header.Set("Authorization", "Bearer ag_at_other")
+		inner.ServeHTTP(w, r)
+	})).ServeHTTP(httptest.NewRecorder(), r)
+	inner.ServeHTTP(httptest.NewRecorder(), r)
+	want(t, "ran", ran, 2)
+	want(t, "consent_first", h.firsts(), []any{true, nil, nil, nil})
 }
 
 func TestAnEditedTokenInfoDoesNotSteerTheNextGate(t *testing.T) {
