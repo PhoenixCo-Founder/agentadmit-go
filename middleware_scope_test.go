@@ -68,3 +68,26 @@ func TestWriteMiddlewareErrorInsufficientScopeUnknownRequired(t *testing.T) {
 		t.Errorf("granted_scopes should be a JSON array, got %T", body["granted_scopes"])
 	}
 }
+
+// No route changes the scopes of an existing connection, so the message the
+// agent relays names a new connection and no settings screen.
+func TestInsufficientScopeMessageNamesANewConnection(t *testing.T) {
+	cases := []struct {
+		required []string
+		want     string
+	}{
+		{[]string{"write:data"}, "This action requires write:data scope. Adding it takes a new connection that the user authorizes."},
+		{nil, "Token lacks required scopes. Adding one takes a new connection that the user authorizes."},
+	}
+	for _, tc := range cases {
+		var body struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(insufficientScopeBody(&AgentAdmitError{RequiredScopes: tc.required}), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Message != tc.want {
+			t.Errorf("message = %q, want %q", body.Message, tc.want)
+		}
+	}
+}
