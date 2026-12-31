@@ -238,11 +238,11 @@ func insufficientScopeBody(aaErr *AgentAdmitError) []byte {
 	}{
 		Error:         "insufficient_scope",
 		GrantedScopes: granted,
-		Message:       "Token lacks required scopes. The user can grant additional scopes through the AgentAdmit connection settings.",
+		Message:       "Token lacks required scopes. Adding one takes a new connection that the user authorizes.",
 	}
 	if len(aaErr.RequiredScopes) > 0 {
 		body.RequiredScope = strings.Join(aaErr.RequiredScopes, " ")
-		body.Message = fmt.Sprintf("This action requires %s scope. The user can grant additional scopes through the AgentAdmit connection settings.", body.RequiredScope)
+		body.Message = fmt.Sprintf("This action requires %s scope. Adding it takes a new connection that the user authorizes.", body.RequiredScope)
 	}
 	b, err := json.Marshal(body)
 	if err != nil {

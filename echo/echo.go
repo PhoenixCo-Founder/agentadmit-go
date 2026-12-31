@@ -161,12 +161,12 @@ func insufficientScopePayload(aaErr *agentadmit.AgentAdmitError) map[string]inte
 	payload := map[string]interface{}{
 		"error":          "insufficient_scope",
 		"granted_scopes": granted,
-		"message":        "Token lacks required scopes. The user can grant additional scopes through the AgentAdmit connection settings.",
+		"message":        "Token lacks required scopes. Adding one takes a new connection that the user authorizes.",
 	}
 	if len(aaErr.RequiredScopes) > 0 {
 		rs := strings.Join(aaErr.RequiredScopes, " ")
 		payload["required_scope"] = rs
-		payload["message"] = fmt.Sprintf("This action requires %s scope. The user can grant additional scopes through the AgentAdmit connection settings.", rs)
+		payload["message"] = fmt.Sprintf("This action requires %s scope. Adding it takes a new connection that the user authorizes.", rs)
 	}
 	return payload
 }
