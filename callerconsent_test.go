@@ -332,23 +332,25 @@ func TestCallerConsent_ExternalMalformedVerdictFallsBackToLedger(t *testing.T) {
 	// A type-malformed consent block is dropped by decodeVerifyResponse
 	// (nil verdict) and must behave exactly like an absent one: ledger
 	// fallback, never a grant.
-	consentHits := &atomic.Int32{}
-	client := newCallerConsentClient(t, externalPathHandler(
-		`{"active":true,"user_id":"user_1","connection_id":"conn_1","scopes":["read:things"],"app_id":"app_1","consent":{"granted":"yes"}}`,
-		http.StatusOK,
-		`{"caller_class":"external_agent","granted":true,"source":"setting","evaluated_at":"x"}`,
-		consentHits, nil,
-	))
-	called, next := nextRecorder()
-	rec := httptest.NewRecorder()
+	for _, block := range []string{`{"granted":"yes"}`, `{}`, `{"granted":null}`, `{"source":"setting"}`} {
+		consentHits := &atomic.Int32{}
+		client := newCallerConsentClient(t, externalPathHandler(
+			`{"active":true,"user_id":"user_1","connection_id":"conn_1","scopes":["read:things"],"app_id":"app_1","consent":`+block+`}`,
+			http.StatusOK,
+			`{"caller_class":"external_agent","granted":true,"source":"setting","evaluated_at":"x"}`,
+			consentHits, nil,
+		))
+		called, next := nextRecorder()
+		rec := httptest.NewRecorder()
 
-	client.CallerConsentMiddleware(CallerConsentOptions{})(next).ServeHTTP(rec, agentReq())
+		client.CallerConsentMiddleware(CallerConsentOptions{})(next).ServeHTTP(rec, agentReq())
 
-	if !called.Load() {
-		t.Fatalf("next handler must run; status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if consentHits.Load() != 1 {
-		t.Fatalf("expected exactly 1 /consent/check call, got %d", consentHits.Load())
+		if !called.Load() {
+			t.Fatalf("%s: next handler must run; status=%d body=%s", block, rec.Code, rec.Body.String())
+		}
+		if consentHits.Load() != 1 {
+			t.Fatalf("%s: expected exactly 1 /consent/check call, got %d", block, consentHits.Load())
+		}
 	}
 }
 

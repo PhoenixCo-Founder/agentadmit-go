@@ -228,8 +228,8 @@ type ScopeOptions struct {
 	// Setting it opts the route into confirm-each-time telemetry: the
 	// middleware reads the request body once (re-buffering it so the handler
 	// still reads it in full), sends "sha256:<hex>" over those exact bytes as
-	// the request digest, and sends the summary, trimmed and capped at 200
-	// characters. The summary is shown as the headline of the hosted
+	// the request digest, and sends the summary, trimmed and cut at 200
+	// UTF-16 code units (an emoji counts as two). The summary is shown as the headline of the hosted
 	// confirmation page and committed into the passkey signature; AgentAdmit
 	// does not verify it against the request.
 	ActionSummary func(r *http.Request, body []byte) string
@@ -262,8 +262,13 @@ type ScopeOptions struct {
 	// ReportOutcome enables the post-handler outcome hook. When true, the
 	// middleware reports only after the app handler returns with a valid HTTP
 	// status and the request context was not canceled. Aborted responses are
-	// left unreported; use ReportOutcome directly if your app must record
-	// OutcomeUnknown.
+	// left unreported. A 5xx answer is reported as OutcomeUnknown (1.17.0). A
+	// call the consent gate in front already reports is not reported twice.
+	//
+	// The status has to be written: a net/http handler that returns without
+	// writing is not reported (1.17.0; reported as 200 before), because a
+	// middleware in front may still answer with an error. Call
+	// w.WriteHeader(http.StatusNoContent) or write a body.
 	ReportOutcome bool
 }
 
@@ -359,7 +364,7 @@ func RequestTelemetryWithOptions(r *http.Request, opts ScopeOptions, requiredSco
 	if opts.ActionSummary != nil {
 		withCallbackInput(r, body, func(cr *http.Request, cb []byte) {
 			if summary := strings.TrimSpace(safeActionSummary(opts.ActionSummary, cr, cb)); summary != "" {
-				tel.ActionSummary = truncateRunes(summary, maxActionSummaryChars)
+				tel.ActionSummary = capSummary(summary)
 			}
 		})
 	}

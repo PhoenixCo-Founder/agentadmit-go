@@ -161,10 +161,9 @@ func parseActionFieldsRejected(respBytes []byte) *ActionFieldsRejectedError {
 		names = append(names, name)
 	}
 	description, _ := rawString(fields["error_description"])
+	// Fixed words and the field names only: this text is the answer to the
+	// agent. The hosted description stays on Description for the app.
 	message := "The authorization service refused action field(s) " + strings.Join(names, ", ")
-	if description != "" {
-		message += ": " + description
-	}
 	return &ActionFieldsRejectedError{
 		AgentAdmitError: newError(ErrCodeActionFieldsRejected, message, nil),
 		InvalidFields:   names,
@@ -252,15 +251,25 @@ func RequestBodyErrorPayload(err error) (int, map[string]interface{}) {
 // ActionFieldErrorPayload returns the HTTP 500 server_error body for an
 // *ActionMoneyOptionError or *ActionFieldsRejectedError (the app's own action
 // fields, not the agent's token), or nil for any other error. The net/http,
-// gin and echo middleware use it, so the body is the same in all three.
+// gin and echo middleware use it, so the body is the same in all three. An
+// error of either type that the SDK did not build (a zero value or a typed
+// nil) gets a fixed text.
 func ActionFieldErrorPayload(err error) map[string]interface{} {
 	var moneyErr *ActionMoneyOptionError
 	if errors.As(err, &moneyErr) {
-		return map[string]interface{}{"error": "server_error", "error_description": moneyErr.Message}
+		text := actionMoneyMessages[ActionMoneyReasonError]
+		if moneyErr != nil && moneyErr.AgentAdmitError != nil {
+			text = moneyErr.Message
+		}
+		return map[string]interface{}{"error": "server_error", "error_description": text}
 	}
 	var fieldsErr *ActionFieldsRejectedError
 	if errors.As(err, &fieldsErr) {
-		return map[string]interface{}{"error": "server_error", "error_description": fieldsErr.Message}
+		text := "The authorization service refused an action field this app sent."
+		if fieldsErr != nil && fieldsErr.AgentAdmitError != nil {
+			text = fieldsErr.Message
+		}
+		return map[string]interface{}{"error": "server_error", "error_description": text}
 	}
 	return nil
 }

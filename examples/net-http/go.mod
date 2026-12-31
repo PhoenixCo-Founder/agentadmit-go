@@ -1,6 +1,6 @@
 module github.com/PhoenixCo-Founder/agentadmit-go/examples/net-http
 
-go 1.21
+go 1.26.0
 
 require github.com/PhoenixCo-Founder/agentadmit-go v0.0.0
 

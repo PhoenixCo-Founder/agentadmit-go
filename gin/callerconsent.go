@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go"
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 	"github.com/gin-gonic/gin"
 )
 
@@ -25,6 +26,9 @@ import (
 // the core middleware has already written the JSON error response and the
 // Gin chain is aborted.
 //
+// With opts.ReportOutcome set, a status that is only set, c.Status(204), is not
+// reported; see MiddlewareWithOptions.
+//
 // Usage:
 //
 //	r.GET("/api/records", aggin.CallerConsent(client, agentadmit.CallerConsentOptions{
@@ -34,22 +38,35 @@ import (
 func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptions) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		permitted := false
+		report := opts.ReportOutcome
+		core := opts
+		core.ReportOutcome = false // Gin, not the core, sees the status sent
 		inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			permitted = true
 			// The core middleware attached caller class, consent verdict, and
 			// (external-agent path) TokenInfo to the request context — carry
 			// them into the rest of the Gin chain.
 			c.Request = r
-			if info := agentadmit.TokenFromContext(r.Context()); info != nil {
+			ctx := r.Context()
+			info := agentadmit.TokenFromContext(ctx)
+			if info != nil {
 				c.Set(TokenInfoKey, info)
 			}
+			// A person's call inside an agent's still finds the outer row
+			// here; it is not its own.
+			if !report || info == nil || agentadmit.CallerClassFromContext(ctx) != agentadmit.CallerClassExternalAgent {
+				c.Next()
+				return
+			}
+			w := watch(ctx, c, client, info.AuditRowID)
+			c.Next()
+			w.done()
 		})
-		client.CallerConsentMiddleware(opts)(inner).ServeHTTP(c.Writer, c.Request)
+		client.CallerConsentMiddleware(core)(inner).ServeHTTP(c.Writer,
+			c.Request.WithContext(gate.WithAdapterReports(c.Request.Context(), report)))
 		if !permitted {
 			// The core middleware wrote the denial (401/403/503) to c.Writer.
 			c.Abort()
-			return
 		}
-		c.Next()
 	}
 }

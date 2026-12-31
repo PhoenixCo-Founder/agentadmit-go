@@ -1,12 +1,15 @@
 package agentadmit
 
 import (
-	"context"
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
+
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 )
 
 // ---------------------------------------------------------------------------
@@ -68,7 +71,7 @@ func (c *Client) MiddlewareWithOptions(opts ScopeOptions, requiredScopes ...stri
 				return
 			}
 
-			info, err := c.ValidateContextWithTelemetry(r.Context(), token, requiredScopes,
+			info, err := c.ValidateContextWithTelemetry(gate.AllowReuse(r), token, requiredScopes,
 				RequestTelemetryWithOptions(r, opts, requiredScopes...))
 			if err != nil {
 				writeMiddlewareError(w, err)
@@ -77,13 +80,8 @@ func (c *Client) MiddlewareWithOptions(opts ScopeOptions, requiredScopes ...stri
 
 			// Attach TokenInfo to context for downstream handlers.
 			ctx := contextWithToken(r.Context(), info)
-			if opts.ReportOutcome {
-				rec := &statusRecorder{ResponseWriter: w}
-				next.ServeHTTP(rec, r.WithContext(ctx))
-				c.reportOutcomeFromStatus(r, info, rec.Status())
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(ctx))
+			report := opts.ReportOutcome && gate.ClaimReport(ctx, c, info.AuditRowID)
+			c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, report)
 		})
 	}
 }
@@ -110,7 +108,7 @@ func (c *Client) RequireAgentMiddlewareWithOptions(opts ScopeOptions, requiredSc
 				return
 			}
 
-			info, err := c.ValidateContextWithTelemetry(r.Context(), token, requiredScopes,
+			info, err := c.ValidateContextWithTelemetry(gate.AllowReuse(r), token, requiredScopes,
 				RequestTelemetryWithOptions(r, opts, requiredScopes...))
 			if err != nil {
 				writeMiddlewareError(w, err)
@@ -118,24 +116,42 @@ func (c *Client) RequireAgentMiddlewareWithOptions(opts ScopeOptions, requiredSc
 			}
 
 			ctx := contextWithToken(r.Context(), info)
-			if opts.ReportOutcome {
-				rec := &statusRecorder{ResponseWriter: w}
-				next.ServeHTTP(rec, r.WithContext(ctx))
-				c.reportOutcomeFromStatus(r, info, rec.Status())
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(ctx))
+			report := opts.ReportOutcome && gate.ClaimReport(ctx, c, info.AuditRowID)
+			c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, report)
 		})
 	}
 }
 
+// serveAndReport runs the handler and, when asked to, reports the call once by
+// the status it answered with. A handler that returned without writing left the
+// status open: a middleware in front may still send another one, for example
+// after a failed commit, and no middleware sees the 200 net/http sends itself.
+// Such a call is not reported.
+func (c *Client) serveAndReport(w http.ResponseWriter, r *http.Request, next http.Handler, auditRowID string, report bool) {
+	if !report || auditRowID == "" {
+		next.ServeHTTP(w, r)
+		return
+	}
+	ctx := r.Context() // a handler can replace the request in place
+	rec := &statusRecorder{ResponseWriter: w}
+	next.ServeHTTP(rec, r)
+	if rec.hijacked || ctx.Err() != nil {
+		return // no answer the SDK could see, or the caller left
+	}
+	c.ReportOutcomeForStatus(auditRowID, rec.status) // 0 when nothing was written: no report
+}
+
+// statusRecorder keeps the status really sent: the first final one, 0 before.
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status   int
+	hijacked bool
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
-	r.status = code
+	if r.status == 0 && (code >= 200 || code == http.StatusSwitchingProtocols) {
+		r.status = code
+	}
 	r.ResponseWriter.WriteHeader(code)
 }
 
@@ -146,26 +162,25 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 	return r.ResponseWriter.Write(b)
 }
 
-func (r *statusRecorder) Status() int {
-	if r.status == 0 {
-		return http.StatusOK
+// Flush and Hijack keep a streaming or upgrading handler working behind the
+// recorder; Unwrap does it for http.ResponseController.
+func (r *statusRecorder) Flush() { _ = r.FlushError() }
+
+func (r *statusRecorder) FlushError() error {
+	err := http.NewResponseController(r.ResponseWriter).Flush()
+	if err == nil && r.status == 0 {
+		r.status = http.StatusOK
 	}
-	return r.status
+	return err
 }
 
-func (c *Client) reportOutcomeFromStatus(r *http.Request, info *TokenInfo, statusCode int) {
-	if info == nil || info.AuditRowID == "" || r.Context().Err() != nil {
-		return
-	}
-	statusClass := StatusClassFor(statusCode)
-	outcome := OutcomeForStatus(statusCode)
-	if statusClass == nil || outcome == nil {
-		return
-	}
-	go func() {
-		_, _ = c.ReportOutcome(context.Background(), info.AuditRowID, *outcome, statusClass)
-	}()
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(r.ResponseWriter).Hijack()
+	r.hijacked = r.hijacked || err == nil
+	return conn, rw, err
 }
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // writeMiddlewareError writes an appropriate HTTP error response based on the
 // AgentAdmitError code.
@@ -251,6 +266,10 @@ func insufficientScopeBody(aaErr *AgentAdmitError) []byte {
 	return b
 }
 
+// verifyErrorConsentNotGranted is the refusal of a gate whose own verify
+// answer, behind a consent gate, says the data owner refuses external agents.
+const verifyErrorConsentNotGranted = "consent_not_granted"
+
 // CallRefusedPayload builds the 403 response body for an active-response
 // refusal (Code == ErrCodeCallRefused). For a bound_exceeded refusal the
 // hosted error_description/bound/renewal fields are passed through verbatim;
@@ -267,6 +286,9 @@ func CallRefusedPayload(aaErr *AgentAdmitError) map[string]interface{} {
 		code = string(ErrCodeCallRefused)
 	}
 	payload := map[string]interface{}{"error": code}
+	if code == verifyErrorConsentNotGranted {
+		payload["caller_class"] = CallerClassExternalAgent
+	}
 	if aaErr.ErrorDescription != "" {
 		payload["error_description"] = aaErr.ErrorDescription
 	}
@@ -310,7 +332,7 @@ func bearerToken(r *http.Request) string {
 	auth := r.Header.Get("Authorization")
 	// Use a case-insensitive prefix check: accept "bearer ", "Bearer ", etc.
 	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
-		return auth[7:]
+		return strings.TrimSpace(auth[7:])
 	}
 	return ""
 }

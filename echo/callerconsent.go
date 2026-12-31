@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go"
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 	"github.com/labstack/echo/v4"
 )
 
@@ -34,6 +35,9 @@ func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptio
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			permitted := false
+			report := opts.ReportOutcome
+			core := opts
+			core.ReportOutcome = false // Echo, not the core, sees the status sent
 			var nextErr error
 			inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 				permitted = true
@@ -41,12 +45,19 @@ func CallerConsent(client *agentadmit.Client, opts agentadmit.CallerConsentOptio
 				// and (external-agent path) TokenInfo to the request context —
 				// carry them into the rest of the Echo chain.
 				c.SetRequest(r)
+				auditRowID := ""
 				if info := agentadmit.TokenFromContext(r.Context()); info != nil {
 					c.Set(TokenInfoKey, info)
+					// A person's call inside an agent's still finds the outer
+					// row here; it is not its own.
+					if agentadmit.CallerClassFromContext(r.Context()) == agentadmit.CallerClassExternalAgent {
+						auditRowID = info.AuditRowID
+					}
 				}
-				nextErr = next(c)
+				nextErr = nextAndReport(c, next, client, auditRowID, report)
 			})
-			client.CallerConsentMiddleware(opts)(inner).ServeHTTP(c.Response(), c.Request())
+			client.CallerConsentMiddleware(core)(inner).ServeHTTP(c.Response(),
+				c.Request().WithContext(gate.WithAdapterReports(c.Request().Context(), report)))
 			if !permitted {
 				// The core middleware wrote the denial (401/403/503) directly
 				// to the response; nothing further for Echo to handle.

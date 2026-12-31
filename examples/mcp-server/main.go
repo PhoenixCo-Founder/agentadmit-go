@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 
 	"github.com/PhoenixCo-Founder/agentadmit-go"
 )
@@ -61,7 +62,7 @@ const (
 	ErrMethodNotFound = -32601
 	ErrInvalidParams  = -32602
 	ErrUnauthorized   = -32001 // Custom: no/invalid AgentAdmit token
-	ErrForbidden      = -32002 // Custom: insufficient scopes
+	ErrForbidden      = -32002 // Custom: insufficient scopes, consent switched off, or this call refused
 )
 
 // ---------------------------------------------------------------------------
@@ -254,28 +255,55 @@ func (s *MCPServer) handleToolCall(ctx context.Context, req JSONRPCRequest) JSON
 	token, _ := params.Arguments["agentadmit_token"].(string)
 
 	// -----------------------------------------------------------------------
-	// STEP 2: Determine required scopes for this tool.
+	// STEP 2: Determine the scope of this tool. A tool without one is refused.
 	// -----------------------------------------------------------------------
-	requiredScopes := scopesForTool(params.Name)
+	scope := scopeForTool(params.Name)
+	if scope == "" {
+		return errorResponse(req.ID, ErrMethodNotFound, fmt.Sprintf("unknown tool: %s", params.Name))
+	}
 
 	// -----------------------------------------------------------------------
 	// STEP 3: Validate the token via AgentAdmit.
 	//
-	// This is the ONLY place validation happens. AgentAdmit checks:
-	//   - Token exists and has not expired or been revoked
-	//   - Token has the required scopes
-	//
 	// Mandatory introspection: every tool call triggers a real-time check
 	// against api.agentadmit.com. No local JWT validation. No bypass.
+	//
+	// The call declares the scope it exercises, and has the data owner's
+	// consent decided before the scope. The scope list stays nil: it would be
+	// checked here, before the consent of step 4.
 	// -----------------------------------------------------------------------
-	tokenInfo, err := s.client.ValidateContext(ctx, token, requiredScopes)
+	tokenInfo, err := s.client.ValidateContextWithTelemetry(ctx, token, nil,
+		&agentadmit.VerifyTelemetry{ScopeUsed: scope, ConsentFirst: true})
 	if err != nil {
 		log.Printf("AgentAdmit validation failed for tool %q: %v", params.Name, err)
 		return agentAdmitErrorToRPC(req.ID, err)
 	}
 
 	// -----------------------------------------------------------------------
-	// STEP 4: Token is valid and scoped. Execute the tool.
+	// STEP 4: The data owner's consent for external agents, then the scope.
+	// Without a verdict on the answer, ask the Consent Ledger; no answer there
+	// refuses the call.
+	// -----------------------------------------------------------------------
+	consent := tokenInfo.Consent
+	if consent == nil {
+		if tokenInfo.UserID == "" {
+			return errorResponse(req.ID, -32603, "consent_unavailable")
+		}
+		consent, err = s.client.CheckConsentContext(ctx, tokenInfo.UserID, agentadmit.CallerClassExternalAgent, nil)
+		if err != nil {
+			log.Printf("AgentAdmit consent check failed for tool %q: %v", params.Name, err)
+			return agentAdmitErrorToRPC(req.ID, err)
+		}
+	}
+	if !consent.Granted {
+		return errorResponse(req.ID, ErrForbidden, "consent_not_granted: the user has switched external agents off")
+	}
+	if !slices.Contains(tokenInfo.Scopes, scope) {
+		return errorResponse(req.ID, ErrForbidden, "Token lacks required permissions for this tool. The user needs to grant additional scopes.")
+	}
+
+	// -----------------------------------------------------------------------
+	// STEP 5: Token is valid, permitted and scoped. Execute the tool.
 	// -----------------------------------------------------------------------
 	log.Printf("Tool %q called by app_id=%s with scopes=%v", params.Name, tokenInfo.AppID, tokenInfo.Scopes)
 
@@ -361,16 +389,12 @@ func (s *MCPServer) toolGetMeals(id interface{}, args map[string]interface{}, _ 
 
 // scopesForTool returns the AgentAdmit scopes required for a given MCP tool.
 // This is the authoritative mapping — update it as you add new tools.
-func scopesForTool(toolName string) []string {
-	scopes := map[string][]string{
-		"get_workouts": {"read:workouts"},
-		"log_workout":  {"create:workouts"},
-		"get_meals":    {"read:meals"},
-	}
-	if s, ok := scopes[toolName]; ok {
-		return s
-	}
-	return nil
+func scopeForTool(toolName string) string {
+	return map[string]string{
+		"get_workouts": "read:workouts",
+		"log_workout":  "create:workouts",
+		"get_meals":    "read:meals",
+	}[toolName]
 }
 
 // agentAdmitErrorToRPC converts an AgentAdmit error to a JSON-RPC error response.
@@ -380,6 +404,11 @@ func agentAdmitErrorToRPC(id interface{}, err error) JSONRPCResponse {
 	}
 	if agentadmit.IsInsufficientScopes(err) {
 		return errorResponse(id, ErrForbidden, "Token lacks required permissions for this tool. The user needs to grant additional scopes.")
+	}
+	if agentadmit.IsCallRefused(err) {
+		// The token is active; this one call is refused. This example carries
+		// no confirmation, so a confirm-each-time scope ends here.
+		return errorResponse(id, ErrForbidden, "AgentAdmit refused this call. The tool was not run.")
 	}
 	if agentadmit.IsServiceUnavailable(err) {
 		return errorResponse(id, -32603, "AgentAdmit service temporarily unavailable. Please retry.")

@@ -6,13 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"math/rand"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 )
 
 const (
@@ -44,6 +49,10 @@ type Client struct {
 	apiURLStr  string
 	http       *http.Client
 	maxRetries int
+	errorLog   *log.Logger
+
+	// unnamedClass: ClassifyNonAgent's unknown answer is logged once.
+	unnamedClass sync.Once
 
 	// sleep waits for d or until ctx is cancelled. Overridable in tests so
 	// retry behavior can be asserted without real waits.
@@ -129,6 +138,7 @@ func New(cfg Config) (*Client, error) {
 		apiURLStr:  apiURLStr,
 		http:       &http.Client{Timeout: timeout},
 		maxRetries: maxRetries,
+		errorLog:   cfg.ErrorLog,
 		sleep: func(ctx context.Context, d time.Duration) error {
 			select {
 			case <-ctx.Done():
@@ -205,6 +215,22 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		}
 	}
 	applyTelemetry(&reqBody, tel)
+	if info := c.reusedCall(ctx, reqBody); info != nil {
+		if missing := missingScopes(info.Scopes, requiredScopes); len(missing) > 0 {
+			scopeErr := newError(ErrCodeInsufficientScopes,
+				fmt.Sprintf("token missing required scopes: %v", missing), nil)
+			scopeErr.RequiredScopes = missing
+			scopeErr.GrantedScopes = info.Scopes
+			return nil, scopeErr
+		}
+		return info, nil
+	}
+	// A gate's own verify call behind a consent gate asks for consent before
+	// the scope too, as that gate did (1.17.0).
+	front := gate.Front(ctx, token)
+	if front != nil {
+		reqBody.ConsentFirst = true
+	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, newError(ErrCodeConfig, "failed to marshal verify request", err)
@@ -223,7 +249,7 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("User-Agent", userAgent)
 
-		resp, err := c.http.Do(req)
+		resp, err := c.withoutRedirects().Do(req)
 		if err != nil {
 			return nil, newError(ErrCodeServiceUnavailable, "introspection request failed", err)
 		}
@@ -350,6 +376,13 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 			return nil, denial
 		}
 
+		// Before any scope answer: a refused agent learns nothing about scopes.
+		if front != nil {
+			if err := holdToFront(ctx, front, info); err != nil {
+				return nil, err
+			}
+		}
+
 		// Scope enforcement (AgentAdmit also enforces server-side, but this gives
 		// a clear local error for logging and fast-fail before sending data).
 		if len(requiredScopes) > 0 {
@@ -375,7 +408,8 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 // blocks are decoded leniently in a second pass: they are additive
 // metadata, so a type-malformed block must not take down an otherwise
 // valid verify. When a block fails to unmarshal it is dropped and the
-// corresponding field is left nil.
+// corresponding field is left nil. One exception: an explicit consent
+// refusal is kept as a refusal, whatever else in its block is malformed.
 //
 // This does not weaken consent or presence semantics: nil Consent means
 // "no verdict" and nil Presence means "not verified"; gated callers must
@@ -402,12 +436,14 @@ func decodeVerifyResponse(data []byte) (*TokenInfo, error) {
 	info := envelope.TokenInfo
 	info.Consent = nil
 	if len(envelope.RawConsent) > 0 && string(envelope.RawConsent) != "null" {
-		var verdict ConsentVerdict
-		if err := json.Unmarshal(envelope.RawConsent, &verdict); err == nil {
-			info.Consent = &verdict
+		if verdict, err := decodeConsentVerdict(envelope.RawConsent); err == nil {
+			info.Consent = verdict
+		} else if refusesConsent(envelope.RawConsent) {
+			info.Consent = &ConsentVerdict{CallerClass: CallerClassExternalAgent}
 		}
-		// On unmarshal failure the malformed consent block is dropped and
-		// verification proceeds without a verdict.
+		// A malformed consent block, or one that states no true or false, is
+		// dropped and verification proceeds without a verdict. An explicit
+		// refusal stands, whatever else in the block is malformed.
 	}
 	info.Presence = nil
 	if len(envelope.RawPresence) > 0 && string(envelope.RawPresence) != "null" {
@@ -545,7 +581,7 @@ func applyTelemetry(body *verifyRequest, tel *VerifyTelemetry) {
 	// Confirm-each-time fields: trimmed, capped, omitted when empty.
 	body.ActionAttestationID = truncateRunes(strings.TrimSpace(tel.ActionAttestationID), maxActionAttestationChars)
 	body.RequestDigest = truncateRunes(strings.TrimSpace(tel.RequestDigest), maxRequestDigestChars)
-	body.ActionSummary = truncateRunes(strings.TrimSpace(tel.ActionSummary), maxActionSummaryChars)
+	body.ActionSummary = capSummary(tel.ActionSummary)
 	// Amount, currency and payee (1.17.0): exactly as given, checked by
 	// checkActionMoney before this runs.
 	if m := tel.ActionMoney; m != nil {
@@ -556,6 +592,26 @@ func applyTelemetry(body *verifyRequest, tel *VerifyTelemetry) {
 			body.ActionPayee = &payee
 		}
 	}
+}
+
+// capSummary returns the action summary as it is sent: trimmed, cut to the
+// hosted limit between characters, and trimmed again at the cut (1.17.0).
+// The hosted limit counts UTF-16 code units, so a character outside the
+// Basic Multilingual Plane (an emoji) counts as two. It reads no further
+// than the cut.
+func capSummary(s string) string {
+	s = strings.TrimSpace(s)
+	units := 0
+	for i, r := range s {
+		units++
+		if r > 0xFFFF {
+			units++
+		}
+		if units > maxActionSummaryChars {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return s
 }
 
 // truncateRunes returns s truncated to at most max runes.
@@ -757,6 +813,92 @@ func TokenFromContext(ctx context.Context) *TokenInfo {
 // Used internally by middleware.
 func contextWithToken(ctx context.Context, info *TokenInfo) context.Context {
 	return context.WithValue(ctx, tokenContextKey, info)
+}
+
+// callKeys names a verify call by everything it declares except consent_first
+// and the local scope list; the second key leaves the scope out too.
+func callKeys(body verifyRequest) (key, anyScope string) {
+	body.Scopes, body.ConsentFirst = nil, false
+	full, err := json.Marshal(body)
+	if err != nil {
+		return "", ""
+	}
+	body.ScopeUsed = ""
+	bare, _ := json.Marshal(body)
+	return string(full), string(bare)
+}
+
+// reusedCall returns the consent gate's answer when a gate behind it, on the
+// same request, is about to verify exactly the same call (1.17.0); else nil.
+func (c *Client) reusedCall(ctx context.Context, body verifyRequest) *TokenInfo {
+	call := gate.Reusable(ctx)
+	if call == nil || call.Owner != any(c) {
+		return nil
+	}
+	// A gate for several scopes declares none as used, like a gate that only
+	// asks who is calling; it is not the same question.
+	if len(body.Scopes) > 1 {
+		return nil
+	}
+	key, _ := callKeys(body)
+	whoOnly := body.ScopeUsed == "" && len(body.Scopes) == 0
+	if key == "" || (key != call.Key && !(whoOnly && key == call.AnyScopeKey)) {
+		return nil
+	}
+	info, _ := call.Info().(*TokenInfo)
+	return info
+}
+
+// holdToFront holds a gate's own verify answer against the consent gate in
+// front of it. The call ends when the answer names another data owner (a user
+// of one app is not that of another), whose consent nobody asked for, or refuses consent. On the same request info keeps
+// the verdict that gate went by, which may be a scope group's from the Ledger.
+func holdToFront(ctx context.Context, front *gate.Call, info *TokenInfo) error {
+	settled, _ := front.Info().(*TokenInfo)
+	if settled == nil || settled.UserID != info.UserID || settled.AppID != info.AppID {
+		return newError(ErrCodeInvalidToken, "two verify answers for this call name different users", nil)
+	}
+	if info.Consent != nil && !info.Consent.Granted {
+		refused := newError(ErrCodeCallRefused, "consent not granted", nil)
+		refused.VerifyError = verifyErrorConsentNotGranted
+		refused.ErrorDescription = "The data owner has not enabled external agent access."
+		return refused
+	}
+	if gate.Reusable(ctx) == front {
+		info.Consent = settled.Consent
+	}
+	return nil
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// clone copies the token information with everything it points at, so what an
+// app edits in one handler is not what the next gate reads.
+func (t *TokenInfo) clone() *TokenInfo {
+	out := clonePtr(t)
+	out.Scopes = slices.Clone(t.Scopes)
+	out.Consent = clonePtr(t.Consent)
+	if out.Presence = clonePtr(t.Presence); out.Presence != nil {
+		out.Presence.UV = clonePtr(t.Presence.UV)
+	}
+	out.ActionConfirmation = clonePtr(t.ActionConfirmation)
+	if out.ConsumedReceipt = clonePtr(t.ConsumedReceipt); out.ConsumedReceipt != nil {
+		out.ConsumedReceipt.ChainSeq = clonePtr(t.ConsumedReceipt.ChainSeq)
+		out.ConsumedReceipt.RowHash = clonePtr(t.ConsumedReceipt.RowHash)
+	}
+	if out.DesignatedAgent = clonePtr(t.DesignatedAgent); out.DesignatedAgent != nil {
+		out.DesignatedAgent.Model = clonePtr(t.DesignatedAgent.Model)
+	}
+	if out.AgentReported = clonePtr(t.AgentReported); out.AgentReported != nil {
+		out.AgentReported.Model = clonePtr(t.AgentReported.Model)
+	}
+	return out
 }
 
 // missingScopes returns scopes from required that are absent from granted.

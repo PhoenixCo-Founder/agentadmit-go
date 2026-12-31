@@ -309,8 +309,53 @@ func TestActionMoney_HostedInvalidFieldsIsTheAppsError(t *testing.T) {
 		t.Fatalf("status = %d, want 500", rec.Code)
 	}
 	body := decodeMap(t, rec.Body.Bytes())
-	if body["error"] != "server_error" || !strings.Contains(body["error_description"].(string), "action_amount") {
-		t.Errorf("body = %v", body)
+	if body["error"] != "server_error" || body["error_description"] != "The authorization service refused action field(s) action_amount" {
+		t.Errorf("body = %v, want the fixed words and the field name only", body)
+	}
+}
+
+// A custom error handler can hand over an error the SDK did not build.
+func TestActionFieldErrorPayload_ZeroValueAndTypedNil(t *testing.T) {
+	for name, err := range map[string]error{
+		"money zero value":  &ActionMoneyOptionError{},
+		"money typed nil":   (*ActionMoneyOptionError)(nil),
+		"fields zero value": &ActionFieldsRejectedError{},
+		"fields typed nil":  (*ActionFieldsRejectedError)(nil),
+	} {
+		payload := ActionFieldErrorPayload(err)
+		if text, _ := payload["error_description"].(string); payload["error"] != "server_error" || text == "" {
+			t.Errorf("%s: payload = %v", name, payload)
+		}
+	}
+}
+
+// The hosted limit counts UTF-16 code units; the cut is between characters.
+func TestActionSummary_CutInTheHostedUnit(t *testing.T) {
+	a, emoji := strings.Repeat("a", 199), "\U0001F600"
+	for name, c := range map[string][2]string{
+		"an emoji across the boundary":  {a + emoji + "z", a},
+		"an emoji that ends at the cut": {a[1:] + emoji + "z", a[1:] + emoji},
+		"emoji only":                    {strings.Repeat(emoji, 150), strings.Repeat(emoji, 100)},
+		"accents only":                  {strings.Repeat("\u00e9", 201), strings.Repeat("\u00e9", 200)},
+		"a space at the cut":            {a + " next", a},
+		"short text":                    {"  Pay invoice 1042  ", "Pay invoice 1042"},
+	} {
+		if got := capSummary(c[0]); got != c[1] || capSummary(got) != got {
+			t.Errorf("%s: capSummary = %q, want %q", name, got, c[1])
+		}
+		var captured [][]byte
+		client := newScriptedClient(t, []scriptedReply{{400, `{}`}, {400, `{}`}}, &captured, 0)
+		_, _ = client.ValidateWithTelemetry("ag_at_tok", nil, &VerifyTelemetry{ActionSummary: c[0]})
+		opts := ScopeOptions{ActionSummary: func(*http.Request, []byte) string { return c[0] }}
+		client.MiddlewareWithOptions(opts, "write:payments")(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), payRequest(`{}`))
+		if len(captured) != 2 {
+			t.Fatalf("%s: %d verify calls, want 2", name, len(captured))
+		}
+		for _, sent := range captured {
+			if got := decodeMap(t, sent)["action_summary"]; got != c[1] {
+				t.Errorf("%s: sent %q, want %q", name, got, c[1])
+			}
+		}
 	}
 }
 

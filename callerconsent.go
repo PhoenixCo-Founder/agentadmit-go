@@ -41,6 +41,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/PhoenixCo-Founder/agentadmit-go/internal/gate"
 )
 
 // accessTokenPrefix marks an AgentAdmit access token issued through the
@@ -68,14 +70,27 @@ type CallerConsentOptions struct {
 	// (403 insufficient_scope if the token does not carry it).
 	RequiredScope string
 
-	// ScopeGroup is an optional finer-than-class consent group for ledger
-	// checks. Nil means the class-wide verdict.
+	// ScopeGroup is an optional finer-than-class consent group. Nil means the
+	// class-wide verdict. With a group, a permitted agent call also asks the
+	// Consent Ledger for that group (one more hosted call, counted like any
+	// consent check). On a confirm-each-time route, give the group to this
+	// gate and the scope to a scope gate behind it: the group is asked for
+	// after the verify call, which names the owner, so with both here a
+	// confirmation can be asked for, or spent, on a call the group refuses.
 	ScopeGroup *string
 
 	// GateHuman also gates the human_session class against a stored
 	// human-session consent switch. Off by default: the human path belongs to
 	// your own permission model.
 	GateHuman bool
+
+	// ReportOutcome (1.17.0) reports the response status of a permitted
+	// external agent call to AgentAdmit after the handler returned. Off by
+	// default; meant for routes that change something. Nothing is reported
+	// for a person, for in-app AI, for a call this gate refuses, when the
+	// caller left before the end, or when the handler wrote no answer (see
+	// ScopeOptions.ReportOutcome).
+	ReportOutcome bool
 }
 
 type callerClassContextKey struct{}
@@ -104,13 +119,25 @@ func ConsentVerdictFromContext(ctx context.Context) *ConsentVerdict {
 // is resolved by opts.ClassifyNonAgent (default: human_session). The class is
 // derived, never self-selected by the caller.
 func ClassifyCaller(r *http.Request, opts CallerConsentOptions) string {
+	class, _ := classifyCaller(r, opts)
+	return class
+}
+
+// classifyCaller also tells whether ClassifyNonAgent named one of its classes.
+func classifyCaller(r *http.Request, opts CallerConsentOptions) (class string, named bool) {
 	if strings.HasPrefix(bearerToken(r), accessTokenPrefix) {
-		return CallerClassExternalAgent
+		return CallerClassExternalAgent, true
 	}
-	if opts.ClassifyNonAgent != nil && opts.ClassifyNonAgent(r) == CallerClassInAppAI {
-		return CallerClassInAppAI
+	if opts.ClassifyNonAgent == nil {
+		return CallerClassHumanSession, true
 	}
-	return CallerClassHumanSession
+	switch opts.ClassifyNonAgent(r) {
+	case CallerClassInAppAI:
+		return CallerClassInAppAI, true
+	case CallerClassHumanSession:
+		return CallerClassHumanSession, true
+	}
+	return CallerClassHumanSession, false
 }
 
 // CallerConsentMiddleware returns a net/http middleware enforcing
@@ -133,13 +160,24 @@ func ClassifyCaller(r *http.Request, opts CallerConsentOptions) string {
 func (c *Client) CallerConsentMiddleware(opts CallerConsentOptions) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			callerClass := ClassifyCaller(r, opts)
-			ctx := context.WithValue(r.Context(), callerClassContextKey{}, callerClass)
+			callerClass, named := classifyCaller(r, opts)
+			if !named {
+				// Once per client; the value may come from a credential, so it
+				// is not printed.
+				c.unnamedClass.Do(func() {
+					c.logf("agentadmit: ClassifyNonAgent returned neither %q nor %q; such callers are treated as human sessions",
+						CallerClassHumanSession, CallerClassInAppAI)
+				})
+			}
+			// The adapter's word is about this gate only, not one further in.
+			adapterReports := gate.AdapterReports(r.Context())
+			ctx := gate.WithAdapterReports(r.Context(), false)
+			ctx = context.WithValue(ctx, callerClassContextKey{}, callerClass)
 			r = r.WithContext(ctx)
 
 			switch callerClass {
 			case CallerClassExternalAgent:
-				c.serveExternalAgent(w, r, next, opts)
+				c.serveExternalAgent(w, r, next, opts, adapterReports)
 			case CallerClassInAppAI:
 				c.serveLedgerGated(w, r, next, opts, CallerClassInAppAI,
 					`{"error":"consent_not_granted","caller_class":"in_app_ai","message":"The data owner has not enabled in-app AI analysis."}`)
@@ -168,22 +206,30 @@ func (c *Client) CallerConsentMiddleware(opts CallerConsentOptions) func(http.Ha
 // Ledger for the token's owner, and an erroring ledger or unresolvable owner
 // fails closed (503 consent_unavailable). Access requires a resolved verdict
 // whose Granted is exactly true.
-func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next http.Handler, opts CallerConsentOptions) {
+func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next http.Handler, opts CallerConsentOptions, adapterReports bool) {
 	// Declare the exact exercised scope in the same hosted round trip. The
 	// consent-first flag guarantees a denied caller class cannot learn scope
 	// state before this middleware returns its consent 403.
 	telemetry := RequestTelemetry(r, opts.RequiredScope)
 	telemetry.ConsentFirst = true
-	info, err := c.ValidateContextWithTelemetry(r.Context(), bearerToken(r), nil, telemetry)
+	token := bearerToken(r)
+	info, err := c.ValidateContextWithTelemetry(r.Context(), token, nil, telemetry)
 	if err != nil {
 		writeMiddlewareError(w, err)
 		return
 	}
 
 	// Resolve the consent verdict. decodeVerifyResponse drops a malformed
-	// consent block, so nil covers both absent and malformed.
+	// consent block, so nil covers both absent and malformed; an
+	// explicit refusal is never dropped.
+	//
+	// The inline verdict is the class-wide one: a verify call has no scope
+	// group. An inline refusal stands; after an inline grant a gate with a
+	// group asks the Ledger for that group too, because the data owner may
+	// have switched it off.
 	verdict := info.Consent
-	if verdict == nil {
+	hasGroup := opts.ScopeGroup != nil && *opts.ScopeGroup != ""
+	if verdict == nil || (verdict.Granted && hasGroup) {
 		owner := info.UserID
 		if owner == "" {
 			writeJSONError(w, http.StatusServiceUnavailable,
@@ -220,7 +266,23 @@ func (c *Client) serveExternalAgent(w http.ResponseWriter, r *http.Request, next
 	// The resolved verdict travels with the TokenInfo on the request context,
 	// exactly as an inline verdict does.
 	info.Consent = verdict
-	next.ServeHTTP(w, r.WithContext(contextWithToken(r.Context(), info)))
+	body := verifyRequest{Token: token}
+	applyTelemetry(&body, telemetry)
+	kept := info.clone()
+	call := &gate.Call{
+		Owner:      c,
+		Token:      token,
+		Request:    gate.RequestOf(r),
+		AuditRowID: info.AuditRowID,
+		Info:       func() any { return kept.clone() },
+	}
+	call.Key, call.AnyScopeKey = callKeys(body)
+	defer call.End()
+	if opts.ReportOutcome || adapterReports {
+		call.Claim()
+	}
+	ctx := gate.WithCall(contextWithToken(r.Context(), info), call)
+	c.serveAndReport(w, r.WithContext(ctx), next, info.AuditRowID, opts.ReportOutcome)
 }
 
 // serveLedgerGated enforces a token-less caller class (in_app_ai, or

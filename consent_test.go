@@ -4,7 +4,8 @@ package agentadmit
 //
 // Verify path: the consent block in a verify response is additive metadata.
 // A type-malformed consent block must be dropped (Consent = nil) without
-// failing token validation; a well-formed block must still parse. Nil
+// failing token validation, unless it states granted: false, which stands as
+// a refusal; a well-formed block must still parse. Nil
 // Consent means "no verdict" and consent-gated callers fail closed on it.
 //
 // CheckConsent path: fail-closed semantics. Any transport or decode failure
@@ -184,6 +185,83 @@ func TestCheckConsent_Non200FailsClosed(t *testing.T) {
 		}
 		if verdict != nil {
 			t.Fatalf("status %d: fail closed requires nil verdict on error, got %+v", code, verdict)
+		}
+	}
+}
+
+// TestVerify_ARedirectIsNoAnswer: the verdict inside a verify answer decides the
+// consent gate, and the agent's token goes nowhere else.
+func TestVerify_ARedirectIsNoAnswer(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				w.Header().Set("Location", "/elsewhere")
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte(`{"active":true,"user_id":"u","connection_id":"c","app_id":"a","scopes":["read:x"],"consent":{"granted":true}}`))
+		}))
+		client, err := New(Config{APIKey: "aa_test_dummy", APIURL: server.URL, VerifyURL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		called, next := nextRecorder()
+		rec := httptest.NewRecorder()
+		client.CallerConsentMiddleware(CallerConsentOptions{})(next).ServeHTTP(rec, agentReq())
+		server.Close()
+		if called.Load() || rec.Code < 400 {
+			t.Errorf("%d: the app ran: %v, status %d", status, called.Load(), rec.Code)
+		}
+		if calls != 1 {
+			t.Errorf("%d: %d requests", status, calls)
+		}
+	}
+}
+
+// TestCheckConsent_ATrailingSlashInTheAPIURL: the one request goes to the exact
+// path, so no redirect is needed.
+func TestCheckConsent_ATrailingSlashInTheAPIURL(t *testing.T) {
+	for _, slashes := range []string{"", "/", "//"} {
+		paths := []string{}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			_, _ = w.Write([]byte(`{"granted":true}`))
+		}))
+		client, err := New(Config{APIKey: "aa_test_dummy", APIURL: server.URL + slashes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		verdict, err := client.CheckConsent("user_1", CallerClassInAppAI, nil)
+		server.Close()
+		if err != nil || !verdict.Granted {
+			t.Errorf("%q: verdict %+v, error %v", slashes, verdict, err)
+		}
+		if len(paths) != 1 || paths[0] != "/api/v1/consent/check" {
+			t.Errorf("%q: requests %v", slashes, paths)
+		}
+	}
+}
+
+// TestCheckConsent_ARedirectIsNoVerdict: neither the page a redirect points to
+// nor the redirect's own body grants anything.
+func TestCheckConsent_ARedirectIsNoVerdict(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		calls := 0
+		client := newConsentClient(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				w.Header().Set("Location", "/elsewhere")
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte(`{"caller_class":"in_app_ai","granted":true,"source":"setting"}`))
+		})
+		verdict, err := client.CheckConsent("user_1", CallerClassInAppAI, nil)
+		if err == nil || verdict != nil {
+			t.Errorf("%d: verdict %+v, error %v", status, verdict, err)
+		}
+		if calls != 1 {
+			t.Errorf("%d: the redirect was followed", status)
 		}
 	}
 }
