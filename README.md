@@ -628,8 +628,8 @@ The SDK always forwards that header. A route configured with
 plain-language summary, while restoring the body for the handler. The hosted
 signature commits to the scope, method, endpoint, digest, and summary; a
 different retry is refused. The summary is supplied by your app: AgentAdmit
-proves what the human saw but does not verify the description against the
-request.
+shows it on the confirmation page and does not verify the description against
+the request.
 
 The net/http middleware (`MiddlewareWithOptions`,
 `RequireAgentMiddlewareWithOptions`) and the `gin`/`echo` adapters
@@ -867,9 +867,9 @@ info, err := client.ValidateContext(r.Context(), token, scopes)
 
 ## Important
 
-**Mandatory introspection.** All token validation goes through `api.agentadmit.com`. There is no self-hosted mode. No local JWT validation. No bypass. This is required for security, audit logging, and real-time revocation.
+**Mandatory introspection.** All token validation goes through `api.agentadmit.com`. There is no self-hosted mode. No local JWT validation. No bypass. This is required for security, audit logging, and revocation that holds from the next call.
 
-Every agent request triggers a call to AgentAdmit's introspection API. Latency is typically under 200ms and only applies to agent requests, never your regular user traffic. The AI agent is making the API call, not the user - latency here doesn't affect the user experience.
+Every agent request triggers a call to AgentAdmit's introspection API. Your regular user traffic makes no such call.
 
 **Admin revocation.** As the app/server operator, you can revoke any user's agent connection via `client.Revoke(RevokeRequest{ConnectionID: "..."})`, which calls `POST /api/v1/revoke` on the AgentAdmit hosted service. Your own AI agent can also trigger revocation if given the appropriate scope, enabling automated abuse detection and response.
 
@@ -941,7 +941,7 @@ Use `agentadmit.IsRateLimit(err)` for a quick boolean check.
 - Connection Tokens are hashed (SHA-256) before storage - plaintext is never persisted (spec §5.3.1)
 - All agent requests validated via mandatory introspection through AgentAdmit's hosted service
 - Tokens are displayed to users once and never retrievable again
-- User-mediated delivery eliminates prompt injection at the credential exchange layer
+- The token is shown to the user, who gives it to the agent. It does not travel through an automated channel such as a redirect or a webhook, where an injected prompt could intercept it
 
 ## Documentation
 
@@ -1037,23 +1037,28 @@ All rights reserved. Patent pending.
 
 ## Security Alerts
 
-Monitor suspicious agent activity. Six alert type constants: `AlertTypeVolumeSpike`, `AlertTypeFailedScopeAttempts`, `AlertTypeBurstPattern`, `AlertTypeStaleReactivation`, `AlertTypeNewScopeUsage`, `AlertTypeRevokedConnectionAttempt`.
+Monitor suspicious agent activity. Six alert type constants: `AlertTypeVolumeSpike`, `AlertTypeFailedScopeAttempts`, `AlertTypeBurstPattern`, `AlertTypeStaleReactivation`, `AlertTypeNewScopeUsage`, `AlertTypeRevokedConnectionAttempt`. The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
 
 ### Configure Alert Thresholds
 
 ```go
 enabled := true
-threshold := 100.0
-windowMin := 5
+threshold := 3.0
+windowMin := 60
+killAt := 10.0
 
 result, err := client.ConfigureAlerts(agentadmit.ConfigureAlertsRequest{
-    AppID:                  "app_abc123",
-    AlertType:              agentadmit.AlertTypeVolumeSpike,
-    Enabled:                &enabled,
-    ThresholdValue:         &threshold,
-    ThresholdWindowMinutes: &windowMin,
+    AppID:                    "app_abc123",
+    AlertType:                agentadmit.AlertTypeVolumeSpike,
+    Enabled:                  &enabled,
+    ThresholdValue:           &threshold,
+    ThresholdWindowMinutes:   &windowMin,
+    KillSwitchEnabled:        &enabled,
+    KillSwitchThresholdValue: &killAt,
 })
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average, 10 revokes at ten times. A kill switch without `KillSwitchThresholdValue` never revokes. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 
