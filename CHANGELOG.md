@@ -2,7 +2,7 @@
 
 Versions before 1.17.0 are listed under the repository's tags and releases.
 
-## Unreleased
+## 1.17.1 (2027-01)
 
 ### Fixed
 
