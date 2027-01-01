@@ -25,8 +25,8 @@ package agentadmit
 //  4. When the retry is accepted, TokenInfo.ActionConfirmation names the
 //     confirmation that was consumed.
 //
-// AgentAdmit does not verify the summary against the request; it proves what
-// the human was shown.
+// AgentAdmit shows the summary on the confirmation page and does not verify it
+// against the request; the signature commits to the text as sent.
 
 import (
 	"bytes"

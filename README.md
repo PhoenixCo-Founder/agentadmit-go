@@ -869,7 +869,7 @@ info, err := client.ValidateContext(r.Context(), token, scopes)
 
 **Mandatory introspection.** All token validation goes through `api.agentadmit.com`. There is no self-hosted mode. No local JWT validation. No bypass. This is required for security, audit logging, and revocation that holds from the next call.
 
-Every agent request triggers a call to AgentAdmit's introspection API. Your regular user traffic makes no such call.
+Every agent request triggers a call to AgentAdmit's introspection API. A request without a Bearer value makes no such call, and neither does a person's request at the consent gate (`CallerConsentMiddleware`, `CallerConsent` in `gin` and `echo`), which reads a Bearer value as an agent's only when it is an AgentAdmit access token. The scope middleware sends every Bearer value it meets to the hosted service: if your app's own sessions also travel as `Authorization: Bearer`, use the consent gate with `RequiredScope` on those routes, without the scope middleware.
 
 **Admin revocation.** As the app/server operator, you can revoke any user's agent connection via `client.Revoke(RevokeRequest{ConnectionID: "..."})`, which calls `POST /api/v1/revoke` on the AgentAdmit hosted service. Your own AI agent can also trigger revocation if given the appropriate scope, enabling automated abuse detection and response.
 
@@ -1058,7 +1058,7 @@ result, err := client.ConfigureAlerts(agentadmit.ConfigureAlertsRequest{
 })
 ```
 
-For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average (and at least 10 calls in the window), 10 revokes at ten times. A kill switch without `KillSwitchThresholdValue` revokes nothing. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average (and at least 10 calls in the window), 10 revokes at ten times. A kill switch without `KillSwitchThresholdValue` revokes nothing. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app, like this example, take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 
