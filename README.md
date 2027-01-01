@@ -869,7 +869,7 @@ info, err := client.ValidateContext(r.Context(), token, scopes)
 
 **Mandatory introspection.** All token validation goes through `api.agentadmit.com`. There is no self-hosted mode. No local JWT validation. No bypass. This is required for security, audit logging, and revocation that holds from the next call.
 
-Every agent request triggers a call to AgentAdmit's introspection API. A request without a Bearer value makes no such call, and neither does a person's request at the consent gate (`CallerConsentMiddleware`, `CallerConsent` in `gin` and `echo`), which reads a Bearer value as an agent's only when it is an AgentAdmit access token. The scope middleware sends every Bearer value it meets to the hosted service: if your app's own sessions also travel as `Authorization: Bearer`, use the consent gate with `RequiredScope` on those routes, without the scope middleware.
+Every agent request triggers a call to AgentAdmit's introspection API. Your regular user traffic makes no such call: only a Bearer value that starts with `ag_at_` is sent. The consent gate (`CallerConsentMiddleware`, `CallerConsent` in `gin` and `echo`) leaves any other Bearer value to your own authorization. The scope middleware refuses it with 401, so on a route your users also call with `Authorization: Bearer`, use the consent gate with `RequiredScope` in its place.
 
 **Admin revocation.** As the app/server operator, you can revoke any user's agent connection via `client.Revoke(RevokeRequest{ConnectionID: "..."})`, which calls `POST /api/v1/revoke` on the AgentAdmit hosted service. Your own AI agent can also trigger revocation if given the appropriate scope, enabling automated abuse detection and response.
 

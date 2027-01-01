@@ -2,6 +2,12 @@
 
 Versions before 1.17.0 are listed under the repository's tags and releases.
 
+## Unreleased
+
+### Fixed
+
+- A Bearer value that does not start with `ag_at_`, such as your app's own session token, is refused by `Validate` and the scope middlewares without being sent to the hosted service. Before, it was sent and refused there. The answer stays 401 `invalid_token`.
+
 ## 1.17.0 (2026-12)
 
 ### Added
