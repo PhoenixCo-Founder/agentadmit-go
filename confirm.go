@@ -25,8 +25,8 @@ package agentadmit
 //  4. When the retry is accepted, TokenInfo.ActionConfirmation names the
 //     confirmation that was consumed.
 //
-// AgentAdmit does not verify the summary against the request; it proves what
-// the human was shown.
+// AgentAdmit shows the summary on the confirmation page and does not verify it
+// against the request; the signature commits to the text as sent.
 
 import (
 	"bytes"
@@ -114,8 +114,8 @@ type ActionDecline struct {
 
 // ActionConfirmation is the hosted confirm-each-time ceremony staged for one
 // exact action, carried on a confirmation_required refusal. The agent hands
-// ActionSessionURL to the human; only a user-verified passkey on that page
-// produces an attestation, so the agent cannot complete it. The agent then
+// ActionSessionURL to the human; only a signature from a passkey already on
+// file for that user produces an attestation. The agent then
 // retries the same request with the ActionAttestationHeader set to
 // ActionSessionID.
 //

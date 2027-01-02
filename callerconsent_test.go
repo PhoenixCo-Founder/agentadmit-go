@@ -520,6 +520,40 @@ func TestCallerConsent_HumanDefersWithoutLedgerCall(t *testing.T) {
 	}
 }
 
+// A person's own session token never leaves the app: the consent gate defers
+// it to the app's authorization, and the scope middleware refuses it without
+// asking the hosted service.
+func TestPersonsBearerValue_NeverSentToTheHostedService(t *testing.T) {
+	calls := &atomic.Int32{}
+	client := newCallerConsentClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(activeBody))
+	})
+
+	called, next := nextRecorder()
+	client.CallerConsentMiddleware(CallerConsentOptions{RequiredScope: "read:things"})(next).
+		ServeHTTP(httptest.NewRecorder(), humanReq())
+	if !called.Load() {
+		t.Fatal("the consent gate must defer a person's request to the app")
+	}
+
+	for name, mw := range map[string]func(...string) func(http.Handler) http.Handler{
+		"Middleware":             client.Middleware,
+		"RequireAgentMiddleware": client.RequireAgentMiddleware,
+	} {
+		called, next = nextRecorder()
+		rec := httptest.NewRecorder()
+		mw("read:things")(next).ServeHTTP(rec, humanReq())
+		if called.Load() || rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: expected 401 before the handler, got %d handler=%v", name, rec.Code, called.Load())
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 hosted calls, got %d", calls.Load())
+	}
+}
+
 func TestCallerConsent_HumanGatedWhenGateHuman(t *testing.T) {
 	client := newCallerConsentClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

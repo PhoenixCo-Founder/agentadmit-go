@@ -187,6 +187,11 @@ func (c *Client) ValidateContextWithTelemetry(ctx context.Context, token string,
 	if token == "" {
 		return nil, newError(ErrCodeInvalidToken, "token is empty", nil)
 	}
+	// A Bearer value that is not ours, such as the app's own session token, is
+	// refused here and never sent to the hosted service.
+	if !strings.HasPrefix(token, accessTokenPrefix) {
+		return nil, newError(ErrCodeInvalidToken, "not an AgentAdmit access token", nil)
+	}
 
 	// Build request body — telemetry fields are sanitized and omitted when
 	// unknown (omitempty; never null / empty string).
